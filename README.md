@@ -1,7 +1,5 @@
 # Q-CMDP for Safe Multi-Microgrid Dispatch
 
-[中文说明](README.zh-CN.md)
-
 This anonymous code supplement implements constrained reinforcement learning for multi-microgrid dispatch on the IEEE 33-bus and IEEE 123-bus distribution systems. The main entry point is [train.py](train.py).
 
 ## Method
@@ -81,4 +79,4 @@ Tests that require external files report a skip when those inputs are missing. S
 
 ## Review and license
 
-Author information is withheld for double-blind review. The code is distributed under the [MIT License](LICENSE). Third-party models and time series remain subject to their respective terms.
+Author information is withheld during peer review. The code is distributed under the [MIT License](LICENSE). Third-party models and time series remain subject to their respective terms.
