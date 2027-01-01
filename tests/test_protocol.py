@@ -72,13 +72,14 @@ def test_untracked_weights_are_labelled(tmp_path):
 
 def test_calendar(qcmdp_data):
     days = calendar()
-    assert [len(v) for v in days.values()] == [273,31,61]
+    assert [len(v) for v in days.values()] == [273,31,60]
     assert days["train"][-1] == "2018-09-30"
     assert days["validation"][0] == "2018-10-01"
     assert days["test"][0] == "2018-11-01"
+    assert days["test"][-1] == "2018-12-30"
     data = Series(qcmdp_data, 33, {})
     assert data.train.shape == (273*96,4) and data.data.shape == (365*96,4)
-    assert len(set(sum(days.values(),[]))) == 365
+    assert len(set(sum(days.values(),[]))) == 364
 
 
 def test_scenarios(monkeypatch, qcmdp_data):

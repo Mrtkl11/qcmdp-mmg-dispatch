@@ -147,7 +147,8 @@ def run(cfg, csv, out, action="train", model=None, fit_seeds=None, export=False)
             if solo or cfg["system"] != 33 or not fit_seeds:
                 raise ValueError("Use an IEEE 33 ring and five fit seeds")
             from src.critic_fit import fit
-            dates = [data.days["test"][i] for i in np.linspace(0,60,8).round().astype(int)]
+            test_days = data.days["test"]
+            dates = [test_days[i] for i in np.linspace(0, len(test_days) - 1, 8).round().astype(int)]
             result = fit(data.env, trainer, data.days["train"], dates, fit_seeds, out)
         else:
             scenarios = SCENARIOS if (action == "test" or cfg.get("validation_scenarios", False)) and cfg["system"] == 33 and not solo else ["nominal"]

@@ -10,7 +10,7 @@ SCENARIOS = {"nominal": (1.,1.), "load120": (1.2,1.), "renew120": (1.,1.2)}
 
 def calendar():
     days = pd.date_range("2018-01-01", "2018-12-31").strftime("%Y-%m-%d").tolist()
-    return dict(train=days[:273], validation=days[273:304], test=days[304:])
+    return dict(train=days[:273], validation=days[273:304], test=days[304:364])
 
 
 class Series:
