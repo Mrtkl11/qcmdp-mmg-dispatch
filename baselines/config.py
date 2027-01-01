@@ -1,89 +1,37 @@
-from __future__ import annotations
-
+"""Load algorithm-specific fields alongside the shared experiment."""
 import json
+import math
 from pathlib import Path
-from typing import Any, Dict, Mapping, Optional
-
-import torch
 
 
-def read_json(path: Optional[str]) -> Dict[str, Any]:
-    if not path:
-        return {}
-    file_path = Path(path)
-    if not file_path.is_file():
-        raise FileNotFoundError(f"Configuration file not found: {file_path}")
-    with file_path.open("r", encoding="utf-8") as stream:
-        value = json.load(stream)
-    if not isinstance(value, dict):
-        raise ValueError("Configuration must be a JSON object")
-    return value
-
-
-def resolve_device(value: Optional[str]) -> str:
-    if value in (None, "", "auto"):
-        return "cuda" if torch.cuda.is_available() else "cpu"
-    return str(value)
-
-
-def load_algorithm_config(path: str, algorithm: str) -> Dict[str, Any]:
-    payload = read_json(path)
-    environment_reference = payload.get("environment_config")
-    if not isinstance(environment_reference, str):
-        raise ValueError("environment_config must be a JSON path")
-    environment_path = Path(environment_reference)
-    if not environment_path.is_absolute():
-        environment_path = Path(path).resolve().parent / environment_path
-    environment = read_json(str(environment_path))
-    shared = payload.get("shared", {})
-    specific = payload.get(algorithm, {})
-    if not isinstance(shared, dict) or not isinstance(specific, dict):
-        raise ValueError(
-            "The shared and algorithm configuration sections must be objects"
-        )
-    config = dict(shared)
-    config.update(specific)
-    config["device"] = resolve_device(config.get("device"))
-    config["algorithm"] = algorithm
-    config["environment"] = environment
-    required = {
-        "horizon",
-        "updates",
-        "gamma",
-        "actor_lr",
-        "critic_lr",
-        "actor_hidden",
-        "critic_hidden",
-    }
-    missing = sorted(required.difference(config))
-    if missing:
-        raise ValueError(
-            f"Missing configuration fields for {algorithm}: {', '.join(missing)}"
-        )
-    return config
-
-
-def merge_cli_overrides(
-    config: Mapping[str, Any], device: Optional[str], updates: Optional[int]
-) -> Dict[str, Any]:
-    merged = dict(config)
-    if device:
-        merged["device"] = resolve_device(device)
-    if updates is not None:
-        merged["updates"] = int(updates)
-    return merged
-
-
-def resolve_data_path(cli_value: Optional[str], default: Optional[str] = None) -> str:
-    candidates = []
-    if cli_value:
-        candidates.append(Path(cli_value))
-    if default:
-        candidates.append(Path(default))
-    candidates.append(Path.cwd() / "data" / "Environment_data_2018.csv")
-    candidates.append(Path.cwd() / "Environment_data_2018.csv")
-    for candidate in candidates:
-        if candidate.is_file():
-            return str(candidate.resolve())
-    searched = ", ".join(str(path) for path in candidates)
-    raise FileNotFoundError(f"Dataset CSV was not found. Searched: {searched}")
+def load_options(path: Path, algorithm: str, training: dict) -> dict:
+    schema = Path(__file__).resolve().parents[1] / "configs/baselines.template.json"
+    fields = json.loads(schema.read_text(encoding="utf-8"))[algorithm]
+    source = json.loads(path.read_text(encoding="utf-8-sig"))
+    if not isinstance(source, dict) or not isinstance(source.get(algorithm), dict):
+        raise ValueError(f"Provide a JSON object for {algorithm} in --baselines")
+    options = source[algorithm]
+    missing = [key for key in fields if options.get(key) is None]
+    extra = options.keys() - fields.keys()
+    if missing or extra:
+        raise ValueError(f"Invalid {algorithm} settings. Missing {missing}, unknown {sorted(extra)}")
+    if "critic_hidden" in options:
+        widths = options["critic_hidden"]
+        if not isinstance(widths, list) or not widths or any(
+            type(width) is not int or width <= 0 for width in widths
+        ):
+            raise ValueError("critic_hidden must be a list of positive integers")
+    if algorithm == "sac":
+        for key in ("buffer_size", "start_steps", "update_after", "update_epochs"):
+            if type(options[key]) is not int or options[key] < 0:
+                raise ValueError(f"Expected a non-negative integer for {key}")
+        if options["buffer_size"] < max(training["batch_size"], options["update_after"]):
+            raise ValueError("buffer_size must cover batch_size and update_after")
+        if not options["update_epochs"]:
+            raise ValueError("update_epochs must be positive")
+        for key in ("tau", "log_alpha_init", "alpha_lr", "target_entropy"):
+            if type(options[key]) not in (int, float) or not math.isfinite(options[key]):
+                raise ValueError(f"Expected finite {key}")
+        if not 0 < options["tau"] <= 1 or options["alpha_lr"] <= 0:
+            raise ValueError("Expected tau in (0, 1] and a positive alpha_lr")
+    return options

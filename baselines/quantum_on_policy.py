@@ -1,23 +1,14 @@
-from __future__ import annotations
-
-from typing import Any, Dict
-
+"""PPO with a quantum reward critic."""
 from src.qcmdp_model_pennylane import QuantumCriticConfig, VQCCritic
 
-from .on_policy import OnPolicyTrainer
+from .on_policy import PPOTrainer
 
 
-class QPPOTrainer(OnPolicyTrainer):
-    def _build_reward_critic(self, obs_dim: int):
-        config = self.config
-        quantum_config = QuantumCriticConfig(
-            n_qubits=int(config["n_qubits"]),
-            n_layers=int(config["n_layers"]),
-            encoder_hidden=int(config["critic_encoder_hidden"]),
-            weight_scale=float(config["quantum_weight_scale"]),
-            shots=config["shots"],
+class QPPOTrainer(PPOTrainer):
+    def _build_reward_critic(self, obs_dim, options):
+        cfg = self.config
+        critic = QuantumCriticConfig(
+            cfg.n_qubits, cfg.n_layers, cfg.critic_encoder_hidden,
+            cfg.quantum_weight_scale, cfg.shots,
         )
-        return VQCCritic(obs_dim, 1, quantum_config)
-
-    def __init__(self, env: Any, config: Dict[str, Any]):
-        super().__init__(env, config, "qppo")
+        return VQCCritic(obs_dim, 1, critic)

@@ -16,16 +16,9 @@ class QuantumCriticConfig:
 
 
 def build_quantum_device(config: QuantumCriticConfig):
-    shots = config.shots
-    analytic = shots is None or int(shots) <= 0
-    for device_name in ("lightning.gpu", "lightning.qubit", "default.qubit"):
-        try:
-            if analytic:
-                return qml.device(device_name, wires=config.n_qubits)
-            return qml.device(device_name, wires=config.n_qubits, shots=int(shots))
-        except Exception:
-            continue
-    return qml.device("default.qubit", wires=config.n_qubits, shots=shots)
+    if config.shots is None or int(config.shots) <= 0:
+        return qml.device("default.qubit", wires=config.n_qubits)
+    return qml.device("default.qubit", wires=config.n_qubits, shots=int(config.shots))
 
 
 class VQCCritic(nn.Module):
@@ -51,6 +44,16 @@ class VQCCritic(nn.Module):
 
         self.value_head = nn.Linear(self.n_qubits, output_dim)
 
+        self.analytic = self.qcfg.shots is None or self.qcfg.shots <= 0
+        if self.analytic:
+            # The nearest-neighbor CZ chain contributes one minus sign for
+            # each pair of adjacent 1 bits. Wire zero is the leading bit.
+            bits = th.arange(self.n_qubits - 1, -1, -1)
+            basis = th.arange(2 ** self.n_qubits)
+            digits = (basis[:, None] >> bits) & 1
+            pairs = (digits[:, :-1] * digits[:, 1:]).sum(dim=1)
+            self.register_buffer("entangler", (1 - 2 * (pairs % 2)).float(), persistent=False)
+            self.register_buffer("pauli_z", (1 - 2 * digits).float(), persistent=False)
         self.qnode = self._build_qnode()
 
     def _build_qnode(self):
@@ -75,8 +78,8 @@ class VQCCritic(nn.Module):
                         weights[layer_index, qubit_index + self.n_qubits],
                         wires=qubit_index,
                     )
-                for qubit_index in range(self.n_qubits - 1):
-                    qml.CZ(wires=[qubit_index, qubit_index + 1])
+                for wire in range(self.n_qubits - 1):
+                    qml.CZ(wires=[wire, wire + 1])
 
             return [
                 qml.expval(qml.PauliZ(qubit_index))
@@ -84,6 +87,36 @@ class VQCCritic(nn.Module):
             ]
 
         return circuit
+
+    def _analytic_features(self, encoded: th.Tensor) -> th.Tensor:
+        """Exact batched state vectors. Wire zero is the most significant bit."""
+        n = self.n_qubits
+        # RZ(z) RY(y) RX(x)|0> for each qubit.
+        x, y, z = (encoded.reshape(-1, n, 3) * 0.5).unbind(-1)
+        cx, sx, cy, sy = x.cos(), x.sin(), y.cos(), y.sin()
+        phase = th.exp(1j * z)
+        a = th.complex(cy * cx, sy * sx) * phase.conj()
+        b = th.complex(sy * cx, -cy * sx) * phase
+        qubits = th.stack((a, b), dim=-1)
+        state = qubits[:, 0]
+        for wire in range(1, n):
+            state = (state.unsqueeze(-1) * qubits[:, wire, None, :]).flatten(1)
+
+        # Apply RY then RZ on each wire, followed by the diagonal CZ chain.
+        ry, rz = (self.q_weights * 0.5).chunk(2, dim=-1)
+        c, s = ry.cos(), ry.sin()
+        phase = th.exp(1j * rz)
+        gates = th.stack((phase.conj() * c, -phase.conj() * s,
+                          phase * s, phase * c), dim=-1).reshape(-1, n, 2, 2)
+        for layer in gates:
+            for gate in layer:
+                # Rotate the leading bit and move it to the end, restoring
+                # the original bit order after the last wire.
+                state = state.reshape(len(state), 2, -1).transpose(1, 2)
+                state = (state @ gate.T).flatten(1)
+            state = state * self.entangler
+        probabilities = state.real.square() + state.imag.square()
+        return probabilities @ self.pauli_z
 
     def _to_reference_tensor(self, value: th.Tensor) -> th.Tensor:
         if not isinstance(value, th.Tensor):
@@ -95,6 +128,8 @@ class VQCCritic(nn.Module):
             x = x.unsqueeze(0)
 
         encoded = th.atan(self.state_encoder(self._to_reference_tensor(x)))
+        if self.analytic:
+            return self.value_head(self._analytic_features(encoded)).squeeze(-1)
         quantum_features = []
         for encoded_state in encoded.unbind(dim=0):
             circuit_output = self.qnode(encoded_state, self.q_weights)
@@ -147,6 +182,15 @@ class GaussianActor(nn.Module):
         action = th.tanh(pre_tanh_action)
         log_prob = self._squashed_log_prob(dist, pre_tanh_action, action)
         return action, log_prob
+
+    def sample_for_ppo(self, obs: th.Tensor):
+        # The common tanh Jacobian cancels in the old/new policy ratio.
+        dist = self._distribution(obs)
+        latent = dist.sample()
+        return th.tanh(latent), dist.log_prob(latent).sum(-1), latent
+
+    def latent_log_prob(self, obs: th.Tensor, latent: th.Tensor):
+        return self._distribution(obs).log_prob(latent).sum(-1)
 
     def log_prob(self, obs: th.Tensor, action: th.Tensor) -> th.Tensor:
         action = action.clamp(-1.0 + self.eps, 1.0 - self.eps)

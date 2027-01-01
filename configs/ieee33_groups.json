@@ -1,0 +1,18 @@
+{
+  "partitions": {
+    "MG1": [1, 2, 3, 4, 5, 6, 23, 24, 25],
+    "MG2": [7, 8, 9, 10, 11, 12],
+    "MG3": [13, 14, 15, 16, 17, 18],
+    "MG4": [19, 20, 21, 22],
+    "MG5": [26, 27, 28, 29, 30, 31, 32, 33]
+  },
+  "device_map": {
+    "MG1": {"diesel_bus": [4], "pv_bus": [5], "wind_bus": [6, 24], "bess_bus": [3, 25]},
+    "MG2": {"diesel_bus": [9], "pv_bus": [8], "wind_bus": [8, 11], "bess_bus": [12]},
+    "MG3": {"diesel_bus": [16], "pv_bus": [14], "wind_bus": [13], "bess_bus": [15]},
+    "MG4": {"diesel_bus": [19], "pv_bus": [22], "wind_bus": [20], "bess_bus": [21]},
+    "MG5": {"diesel_bus": [27], "pv_bus": [30], "wind_bus": [33], "bess_bus": [32]}
+  },
+  "allocation": "Equal split of each microgrid total over listed sites of the same type.",
+  "assumption": "MG2 connects solar generation to bus 8 and wind generation to buses 8 and 11."
+}

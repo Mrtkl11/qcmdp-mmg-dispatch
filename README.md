@@ -1,165 +1,84 @@
-# Anonymous Code Submission for Safe Multi-Microgrid Dispatch
+# Q-CMDP for Safe Multi-Microgrid Dispatch
 
-This repository contains the code supplement for an anonymous manuscript under double-blind review.
+[中文说明](README.zh-CN.md)
 
-It provides the proposed Q-CMDP method, the IEEE 33-bus multi-microgrid environment, fault-tolerant ring federation, QPPO, A2C, PPO, SAC, and constrained PPO.
+This anonymous code supplement implements constrained reinforcement learning for multi-microgrid dispatch on the IEEE 33-bus and IEEE 123-bus distribution systems. The main entry point is [train.py](train.py).
 
 ## Method
 
-Q-CMDP combines a classical Gaussian actor, separate variational quantum reward and safety critics, a primal-dual CMDP update, and decentralized ring federation. Each VQC applies one RX/RY/RZ state-encoding stage, repeated RY/RZ variational layers with nearest-neighbor CZ entanglement, Pauli-Z measurements, and a single linear value readout. The environment applies equipment, SOC, fuel, PCC, and network limits, but it does not use posterior QP action projection, CVXPY, OSQP, or another optimization safety layer.
+A classical Gaussian policy requests diesel generation, battery power and grid exchange. Two variational quantum circuits estimate the reward and safety cost separately. The policy uses both estimates in a primal-dual update. The environment applies device and energy constraints, settles the power balance and computes network violations from the resulting power flow.
 
-The reward channel contains economic dispatch cost, recourse cost, network loss, and training regularizers. The CMDP cost channel contains voltage excess, dispatch-channel capacity excess, and branch-flow capacity excess.
+| System | Network model | Ring training |
+| --- | --- | --- |
+| IEEE 33 | Radial power flow with optional inverter Volt-VAR control | Microgrids collect joint trajectories. Active clients aggregate ordinary weights by arithmetic mean and circuit angles by circular mean, then apply inter-round momentum. |
+| IEEE 123 | Unbalanced OpenDSS feeder with phase-voltage measurements | Each client updates the incoming model locally and mixes the two models before passing the result to the next client. |
 
-Each active client trains from the same incoming global model. Local parameters are combined with an equal-weight arithmetic mean, VQC angles with an equal-weight circular mean, and the result with the previous global state using the configured inter-round momentum. Unavailable clients are bypassed when topology reconfiguration is enabled.
-
-## State and action spaces
-
-The normalized state follows the paper ordering:
-
-```text
-[PV, wind, load, SOC, diesel output, remaining fuel, PCC exchange,
- 33 bus voltages, 32 branch loading states, network loss, buy price, sell price]
-```
-
-The resulting observation dimension is 75. The continuous policy action is:
-
-```text
-[diesel request, battery request, PCC exchange request]
-```
-
-Each action component lies in `[-1, 1]`. The environment maps requests to physically bounded schedules and represents residual deficits or surpluses through load shedding or renewable curtailment. Network violations remain observable CMDP costs rather than post-processed action corrections.
-
-## Repository layout
-
-```text
-qcmdp-upload/
-|-- baselines/
-|-- configs/
-|-- data/
-|-- experiments/
-|-- hardware/
-|-- results/
-|-- scripts/
-|-- src/
-|-- CITATION.cff
-|-- CONTRIBUTING.md
-|-- LICENSE
-|-- README.md
-|-- environment.yml
-|-- pyproject.toml
-`-- requirements.txt
-```
-
-The main implementation is located in:
-
-- `src/ieee33_mmg_env.py`: IEEE 33-bus multi-microgrid environment and DistFlow evaluation;
-- `src/qcmdp_model_pennylane.py`: classical actor and VQC critic;
-- `src/qcmdp_single_mg_training.py`: primal-dual Q-CMDP training and evaluation;
-- `src/ring_federated_qcmdp_training.py`: fault-tolerant equal-weight ring federation.
-
-The comparison implementations are located in `baselines/`. All methods use the same environment, state/action definitions, cost interface, evaluation horizon, and federated aggregation rule.
-
-The `hardware/` utilities export the trained dual-VQC circuits without credentials and summarize repeated QPU Pauli-Z measurements after authorized cloud execution.
-
-## Configuration
-
-Optimizer settings, architecture choices, rollout lengths, batch sizes, update counts, CMDP settings, and federation settings are stored only in JSON files under `configs/`. Python source files do not contain experiment-level training defaults.
-
-- `environment.paper.json`: physical system, reward, and safety-cost definition;
-- `experiment_config.template.json`: Q-CMDP and standard federation settings;
-- `baselines.template.json`: all comparison-method settings;
-- `fault_tolerance.paper.json`: MG3 outage during rounds 21-40 with bypass;
-- `fault_tolerance_ablation.paper.json`: the same outage without topology reconstruction.
-- `hardware_evaluation.template.json`: QPU payload and repeated-measurement paths.
-
-The supplied JSON values follow the paper table where reported and preserve necessary implementation settings not listed in the table. A resolved configuration is saved with each run.
+Both systems support single-microgrid training and joint evaluation of a ring policy. A client outage in the IEEE 33 ring pauses that client's local updates and model exchange while keeping the microgrid in dispatch.
 
 ## Installation
 
-Python 3.10 or newer is recommended.
+Use Python 3.10 or later. Run commands from the repository root in an isolated environment.
 
 ```bash
-pip install -r requirements.txt
+python -m pip install -r requirements.txt
+python train.py --help
 ```
 
-Alternatively:
+Alternatively, create the environment with `conda env create -f environment.yml` and activate it with `conda activate qcmdp-mmg`. The IEEE 123 environment uses OpenDSSDirect.py.
+
+## Inputs
+
+1. Copy [configs/config.template.json](configs/config.template.json) outside the repository or into the ignored `local/` directory. Keep the original template in place because the loader reads its field names.
+2. Complete the sections needed by your system and training mode. A blank template cannot start training. See the [configuration guide](experiments/README.md) for required fields.
+3. Prepare a CSV with `time`, `household_power`, `solar_power`, `wind_power` and `EUR/kWh`. The [data guide](data/README.md) describes the calendar and units. The IEEE network files specify the physical model. Supply the time series separately.
+
+## Training and evaluation
+
+Replace the uppercase path placeholders. Give each command a separate empty or new output directory. Use the same input CSV and configuration throughout.
 
 ```bash
-conda env create -f environment.yml
-conda activate qcmdp-mmg
+python train.py --config CONFIG_JSON --data INPUT_CSV --output TRAIN_DIR
+python train.py --action validation --config CONFIG_JSON --data INPUT_CSV --model TRAIN_DIR/model.pt --output VALIDATION_DIR
+python train.py --action test --config CONFIG_JSON --data INPUT_CSV --model TRAIN_DIR/model.pt --output TEST_DIR
 ```
 
-## Dataset
+Keep the training manifest beside the checkpoint so the evaluator can check its origin. Add `--export` to validation or testing to save the first evaluation day of each scenario locally. IEEE 33 ring testing evaluates the nominal, increased-demand and increased-renewables scenarios.
 
-The local experiment CSV uses the columns:
+The IEEE 33 ring also supports fixed-policy critic fitting through `--action fit`. The [timing module](src/scaling.py) estimates communication time. The [replay module](src/replay.py) measures communication over TLS using a compatible checkpoint. Use each module's `--help` for its inputs.
 
-```text
-time, household_power, solar_power, wind_power, EUR/kWh
-```
+## Repository layout
 
-The merged third-party dataset is excluded from Git by default. Obtain the source series under their applicable terms, create the merged CSV, and pass it with `--data-path`. The repository includes only a small synthetic test fixture, which is not intended for paper-result reproduction.
+| Path | Purpose |
+| --- | --- |
+| [src/](src/) | Network environments, actor, quantum critics, dispatch, federation and evaluation |
+| [configs/](configs/) | Blank experiment templates and fixed IEEE network mappings |
+| [data/](data/) | Input specification and IEEE 123 feeder definition |
+| [experiments/](experiments/) | Configuration and command reference |
+| [tests/](tests/) | Unit tests and checks that use external inputs |
+| [results/](results/) | Empty directory reserved for local output |
+| [baselines/](baselines/) | A2C, PPO, QPPO, SAC and constrained PPO training and evaluation |
+| [scripts/](scripts/) | Method comparisons, outage ablations and sensitivity studies |
+| [hardware/](hardware/) | Circuit export and hardware measurement summaries |
 
-## Single-microgrid experiments
+## Baselines and hardware evaluation
+
+Q-CMDP and the comparison methods share the main configuration, time series and network environment. Supply the [baseline configuration](configs/baselines.template.json) for algorithm-specific settings. Replace `ALGORITHM` with `a2c`, `ppo`, `qppo`, `sac` or `constrained_ppo`.
 
 ```bash
-python -m src.qcmdp_single_mg_training --data-path data/Environment_data_2018.csv --config-json configs/experiment_config.template.json --mg-id 1
-python -m baselines.a2c --data-path data/Environment_data_2018.csv --config-json configs/baselines.template.json --mg-id 1
-python -m baselines.ppo --data-path data/Environment_data_2018.csv --config-json configs/baselines.template.json --mg-id 1
-python -m baselines.qppo --data-path data/Environment_data_2018.csv --config-json configs/baselines.template.json --mg-id 1
-python -m baselines.sac --data-path data/Environment_data_2018.csv --config-json configs/baselines.template.json --mg-id 1
-python -m baselines.constrained_ppo --data-path data/Environment_data_2018.csv --config-json configs/baselines.template.json --mg-id 1
+python -m baselines.runner --algorithm ALGORITHM --config CONFIG_JSON --baselines BASELINES_JSON --data INPUT_CSV --output BASELINE_DIR
 ```
 
-QPPO uses the same classical actor and reward VQC architecture as Q-CMDP with PPO clipping, but it has no safety critic or Lagrange multiplier. C-PPO uses classical reward and safety critics with the same primal-dual constraint objective.
+Use the [experiment scripts](experiments/README.md) to run several methods together. The [hardware tools](hardware/README.md) read both quantum critics from the Q-CMDP checkpoint `model.pt` and check the accompanying `manifest.json`. Circuit export and measurement summaries run locally.
 
-## Federated experiments
+## Tests
 
 ```bash
-python -m src.ring_federated_qcmdp_training --data-path data/Environment_data_2018.csv --config-json configs/experiment_config.template.json
-python -m baselines.federated --algorithm qppo --data-path data/Environment_data_2018.csv --config-json configs/baselines.template.json
+python -m pip install -r requirements-dev.txt
+python -m pytest -q -rs
 ```
 
-Replace `qppo` with `a2c`, `ppo`, `sac`, or `constrained_ppo` for the other baselines.
+Tests that require external files report a skip when those inputs are missing. See the [test input guide](experiments/README.md) to enable them.
 
-## Reproduction scripts
+## Review and license
 
-Windows PowerShell:
-
-```powershell
-.\scripts\reproduce_main_results.ps1
-.\scripts\reproduce_ablation.ps1
-```
-
-Bash:
-
-```bash
-bash scripts/reproduce_main_results.sh
-bash scripts/reproduce_ablation.sh
-```
-
-The sensitivity runner accepts the dataset followed by one or more complete Q-CMDP JSON configurations:
-
-```bash
-bash scripts/reproduce_sensitivity.sh data/Environment_data_2018.csv configs/run_a.json configs/run_b.json
-```
-
-## Quantum hardware evaluation
-
-```bash
-python -m hardware.export_qpu_payload --config-json configs/hardware_evaluation.template.json
-python -m hardware.summarize_qpu_results --config-json configs/hardware_evaluation.template.json
-```
-
-The export contains the exact paper-aligned VQC gates and trained parameters. QPU submission uses the researcher's authorized vendor account; credentials and account-specific submission code are not stored in this repository.
-
-## Outputs
-
-Runs write model checkpoints, resolved configurations, convergence tables, dispatch histories, bus-voltage and line-loading time series, and evaluation figures under `results/`. Existing experimental results are not modified by source preparation.
-
-## Anonymous review
-
-This code supplement is provided solely for anonymous peer review. Citation and author information will be restored after the review process.
-
-## License
-
-This project is released under the MIT License.
+Author information is withheld for double-blind review. The code is distributed under the [MIT License](LICENSE). Third-party models and time series remain subject to their respective terms.

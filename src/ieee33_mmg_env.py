@@ -1,4 +1,7 @@
 from typing import Dict as TypingDict, Any, List
+from copy import deepcopy
+import json
+from pathlib import Path
 import numpy as np
 import pandas as pd
 
@@ -70,21 +73,24 @@ REQUIRED_ENV_FIELDS = {
     "price_normalization_reference",
 }
 
-DEFAULT_PARTITIONS = {
-    "MG1": [1, 2, 3, 4, 5, 6],
-    "MG2": [7, 8, 9, 10, 11, 12],
-    "MG3": [13, 14, 15, 16, 17, 18],
-    "MG4": [19, 20, 21, 22, 23, 24, 25],
-    "MG5": [26, 27, 28, 29, 30, 31, 32, 33],
-}
+_GROUPS = json.loads((Path(__file__).resolve().parents[1] / "configs" /
+                      "ieee33_groups.json").read_text(encoding="utf-8"))
+DEFAULT_PARTITIONS = _GROUPS["partitions"]
+DEFAULT_DEVICE_MAP = _GROUPS["device_map"]
 
-DEFAULT_DEVICE_MAP = {
-    "MG1": {"diesel_bus": 4, "pv_bus": 5, "wind_bus": 6, "bess_bus": 3},
-    "MG2": {"diesel_bus": 9, "pv_bus": 8, "wind_bus": 11, "bess_bus": 12},
-    "MG3": {"diesel_bus": 16, "pv_bus": 14, "wind_bus": 13, "bess_bus": 15},
-    "MG4": {"diesel_bus": 19, "pv_bus": 22, "wind_bus": 24, "bess_bus": 25},
-    "MG5": {"diesel_bus": 27, "pv_bus": 30, "wind_bus": 33, "bess_bus": 32},
-}
+
+def validate_mapping(partitions, devices):
+    zones = {f"MG{i}" for i in range(1, 6)}
+    if set(partitions) != zones or set(devices) != zones:
+        raise ValueError("Missing or extra microgrid")
+    if sorted(b for buses in partitions.values() for b in buses) != list(range(1, 34)):
+        raise ValueError("Each of the 33 buses must occur exactly once")
+    for zone, buses in partitions.items():
+        if set(devices[zone]) != {"pv_bus", "wind_bus", "bess_bus", "diesel_bus"}:
+            raise ValueError(f"Invalid equipment types in {zone}")
+        for kind, sites in devices[zone].items():
+            if not sites or len(set(sites)) != len(sites) or not set(sites).issubset(buses):
+                raise ValueError(f"Invalid {kind} sites for {zone}")
 
 IEEE33_BUS_LOADS_KW = {
     1: (0.0, 0.0),
@@ -162,9 +168,10 @@ def build_ieee33_config(values: TypingDict[str, Any]) -> TypingDict[str, Any]:
     missing = sorted(REQUIRED_ENV_FIELDS.difference(values))
     if missing:
         raise ValueError(f"Missing environment fields: {', '.join(missing)}")
-    cfg = dict(values)
-    cfg["bus_partitions"] = dict(DEFAULT_PARTITIONS)
-    cfg["device_map"] = dict(DEFAULT_DEVICE_MAP)
+    cfg = deepcopy(values)
+    cfg["bus_partitions"] = deepcopy(DEFAULT_PARTITIONS)
+    cfg["device_map"] = deepcopy(DEFAULT_DEVICE_MAP)
+    validate_mapping(cfg["bus_partitions"], cfg["device_map"])
     return cfg
 
 
@@ -177,7 +184,8 @@ class IEEE33SingleMGEnv(gym.Env):
     ):
         super().__init__()
         self.config = build_ieee33_config(config)
-        self.data = pd.read_csv(data_path)
+        self.data = (data_path.copy() if isinstance(data_path, pd.DataFrame)
+                     else pd.read_csv(data_path))
         required_columns = {
             "household_power",
             "solar_power",
@@ -216,9 +224,11 @@ class IEEE33SingleMGEnv(gym.Env):
         self.zone_wind_weights = np.asarray(
             self.config["zone_wind_weights"], dtype=float
         )
-        self.zone_load_weights /= self.zone_load_weights.sum()
-        self.zone_pv_weights /= self.zone_pv_weights.sum()
-        self.zone_wind_weights /= self.zone_wind_weights.sum()
+        for weights in (self.zone_load_weights, self.zone_pv_weights, self.zone_wind_weights):
+            if (weights.shape != (self.num_microgrids,) or not np.isfinite(weights).all()
+                    or (weights < 0).any() or weights.sum() <= 0):
+                raise ValueError("Each profile requires five nonnegative weights with a positive sum")
+            weights /= weights.sum()
 
         def arr(key: str) -> np.ndarray:
             values = np.asarray(self.config[key], dtype=float)
@@ -267,6 +277,15 @@ class IEEE33SingleMGEnv(gym.Env):
         self.power_flow_max_iterations = int(self.config["power_flow_max_iterations"])
         self.power_flow_tolerance = float(self.config["power_flow_tolerance"])
         self.power_flow_relaxation = float(self.config["power_flow_relaxation"])
+        if not (0 < self.line_safety_margin <= 1 and self.branch_capacity_mva > 0
+                and 0 < self.voltage_min_pu < self.voltage_max_pu and self.base_mva > 0
+                and self.base_kv > 0 and self.grid_buy_price > 0 and self.time_step > 0):
+            raise ValueError("Invalid feeder limits, base values, reference price or dispatch interval")
+        if not (0 <= self.battery_soc_min <= self.initial_soc <= self.battery_soc_max <= 1
+                and 0 < self.battery_efficiency <= 1 and self.battery_capacity > 0
+                and 0 <= self.config["initial_fuel_pct"] <= 100
+                and self.fuel_consumption_rate > 0 and self.diesel_fuel_capacity > 0):
+            raise ValueError("Invalid storage or fuel parameters")
         if self.power_flow_max_iterations <= 0:
             raise ValueError("power_flow_max_iterations must be positive")
         if self.power_flow_tolerance <= 0.0:
@@ -308,6 +327,7 @@ class IEEE33SingleMGEnv(gym.Env):
         z_base_ohm = (self.base_kv**2) / self.base_mva
         self.network_buses = list(range(1, 34))
         self.slack_bus = 1
+        self._init_volt_var()
         self.bus_p_base = np.array(
             [IEEE33_BUS_LOADS_KW[b][0] for b in self.network_buses], dtype=float
         )
@@ -341,6 +361,48 @@ class IEEE33SingleMGEnv(gym.Env):
         self.branch_order = [(b["from_bus"], b["to_bus"]) for b in self.branches]
         self.post_order = list(reversed(self.branch_order))
 
+    def _init_volt_var(self):
+        """Optional IEEE 33 sensitivity case with fixed local inverter control."""
+        options = self.config.get("volt_var", {})
+        if not isinstance(options, dict) or not isinstance(options.get("enabled", False), bool):
+            raise ValueError("volt_var requires an object with a boolean enabled flag")
+        self._vv = None
+        if not options.get("enabled", False):
+            return
+        curve = np.asarray(options.get("curve_pu", [0.92, 0.98, 1.02, 1.08]), dtype=float)
+        limit = float(options.get("q_max_pu", 0.44))
+        if (curve.shape != (4,) or not np.isfinite(curve).all() or
+                not 0 < curve[0] < curve[1] <= 1 <= curve[2] < curve[3]
+                or curve[1] >= curve[2] or not 0 <= limit <= 1):
+            raise ValueError("Invalid volt_var curve_pu or q_max_pu")
+        idle = [options.get("pv_at_night", False), options.get("wind_at_zero", False)]
+        if any(not isinstance(flag, bool) for flag in idle):
+            raise ValueError("pv_at_night and wind_at_zero must be booleans")
+        ratio = float(options.get("kva_per_kw", 1.0))
+        if not np.isfinite(ratio) or ratio < 1.0:
+            raise ValueError("kva_per_kw must be finite and at least 1")
+        sites = []
+        for i in range(self.num_microgrids):
+            for kind, label in enumerate(("pv", "wind")):
+                buses = self.device_map[f"MG{i+1}"][label + "_bus"]
+                rating = ratio * self.config[label + "_capacity"][i] / len(buses)
+                if not np.isfinite(rating) or rating < 0:
+                    raise ValueError("Invalid inverter rating")
+                sites.extend((bus - 1, kind, rating) for bus in buses)
+        index, kind, kva = map(np.array, zip(*sites))
+        self._vv = dict(curve=curve, index=index, kind=kind, kva=kva,
+                        limit=limit, idle=np.asarray(idle)[kind])
+
+    def _inverter_limits(self, active):
+        vv = self._vv
+        p = active[vv["index"], vv["kind"]]
+        s = vv["kva"]
+        if not np.isfinite(p).all() or (np.abs(p) > s + 1e-8).any():
+            raise ValueError("Inverter active output exceeds nameplate")
+        available = (p > 0) | vv["idle"]
+        headroom = np.sqrt(np.maximum(s**2 - p**2, 0.0))
+        return p, np.where(available, np.minimum(headroom, vv["limit"] * s), 0.)
+
     def _prepare_dataframe(self):
         if "time" in self.data.columns:
             self.data["time"] = pd.to_datetime(self.data["time"])
@@ -350,9 +412,7 @@ class IEEE33SingleMGEnv(gym.Env):
                 .set_index("time")
             )
         elif not isinstance(self.data.index, pd.DatetimeIndex):
-            self.data.index = pd.date_range(
-                "2018-01-01", periods=len(self.data), freq="15min"
-            )
+            raise ValueError("A time column or DatetimeIndex is required")
 
     def _profile_split(self, total_value: float, weights: np.ndarray) -> np.ndarray:
         return total_value * weights
@@ -386,6 +446,8 @@ class IEEE33SingleMGEnv(gym.Env):
         a = np.asarray(action, dtype=np.float32).reshape(-1)
         if a.size != 3:
             raise ValueError(f"Action must contain three values, got {a.size}")
+        if not np.isfinite(a).all():
+            raise ValueError("Dispatch requests must be finite")
         return np.clip(a, -1.0, 1.0)
 
     def _obs(
@@ -443,82 +505,37 @@ class IEEE33SingleMGEnv(gym.Env):
         p_load_kw = np.zeros(33, dtype=float)
         q_load_kvar = np.zeros(33, dtype=float)
         p_gen_kw = np.zeros(33, dtype=float)
+        # Keep co-located PV and wind distinct through the joint bus merge.
+        inverter_kw = np.zeros((33, 2)) if self._vv is not None else None
+
+        def distribute(vector, sites, kw):
+            share = kw / len(sites)
+            for bus in sites:
+                vector[bus - 1] += share
 
         for zone_name, buses in self.bus_partitions.items():
             zone = zone_snapshot[zone_name]
-            load_weights = self.bus_load_weights_within_mg[zone_name]
-            zone_load_bus = zone["load_kw"] * load_weights
-            for offset, bus in enumerate(buses):
-                idx = bus - 1
-                p_load_kw[idx] += zone_load_bus[offset]
+            actions = current_actions if zone_name == self.zone_name else {}
+            shed = max(0.0, actions.get("load_shedding_kw", 0.0))
+            demand = max(0.0, zone["load_kw"] - shed)
+            for bus, weight in zip(buses, self.bus_load_weights_within_mg[zone_name]):
                 base_p, base_q = IEEE33_BUS_LOADS_KW[bus]
-                q_ratio = (base_q / base_p) if base_p > 1e-9 else 0.0
-                q_load_kvar[idx] += (
-                    zone_load_bus[offset] * q_ratio * self.load_q_ratio_scale
-                )
+                p_load_kw[bus - 1] = demand * weight
+                if base_p > 0:
+                    q_load_kvar[bus - 1] = demand * weight * base_q / base_p * self.load_q_ratio_scale
 
-            devices = self.device_map[zone_name]
-            p_gen_kw[devices["pv_bus"] - 1] += zone["pv_kw"]
-            p_gen_kw[devices["wind_bus"] - 1] += zone["wind_kw"]
-
-        devices = self.device_map[self.zone_name]
-        p_gen_kw[devices["diesel_bus"] - 1] += max(
-            0.0, current_actions.get("diesel_power_kw", 0.0)
-        )
-
-        batt_p = current_actions.get("battery_power_kw", 0.0)
-        if batt_p >= 0:
-            p_gen_kw[devices["bess_bus"] - 1] += batt_p
-        else:
-            p_load_kw[devices["bess_bus"] - 1] += abs(batt_p)
-
-        controlled_load_shedding = max(
-            0.0, current_actions.get("load_shedding_kw", 0.0)
-        )
-        controlled_curtail = max(0.0, current_actions.get("curtailment_kw", 0.0))
-
-        if controlled_load_shedding > 0:
-            buses = self.bus_partitions[self.zone_name]
-            weights = self.bus_load_weights_within_mg[self.zone_name]
-            for offset, bus in enumerate(buses):
-                p_load_kw[bus - 1] = max(
-                    0.0, p_load_kw[bus - 1] - controlled_load_shedding * weights[offset]
-                )
-                base_p, base_q = IEEE33_BUS_LOADS_KW[bus]
-                q_ratio = (base_q / base_p) if base_p > 1e-9 else 0.0
-                q_load_kvar[bus - 1] = max(
-                    0.0,
-                    q_load_kvar[bus - 1]
-                    - controlled_load_shedding
-                    * weights[offset]
-                    * q_ratio
-                    * self.load_q_ratio_scale,
-                )
-        if controlled_curtail > 0:
-            ren_total = (
-                zone_snapshot[self.zone_name]["pv_kw"]
-                + zone_snapshot[self.zone_name]["wind_kw"]
-            )
-            if ren_total > 1e-9:
-                pv_cut = (
-                    controlled_curtail
-                    * zone_snapshot[self.zone_name]["pv_kw"]
-                    / ren_total
-                )
-                wind_cut = (
-                    controlled_curtail
-                    * zone_snapshot[self.zone_name]["wind_kw"]
-                    / ren_total
-                )
-                p_gen_kw[self.device_map[self.zone_name]["pv_bus"] - 1] = max(
-                    0.0,
-                    p_gen_kw[self.device_map[self.zone_name]["pv_bus"] - 1] - pv_cut,
-                )
-                p_gen_kw[self.device_map[self.zone_name]["wind_bus"] - 1] = max(
-                    0.0,
-                    p_gen_kw[self.device_map[self.zone_name]["wind_bus"] - 1]
-                    - wind_cut,
-                )
+            sites = self.device_map[zone_name]
+            renew = zone["pv_kw"] + zone["wind_kw"]
+            cut = max(0.0, actions.get("curtailment_kw", 0.0))
+            fraction = max(0.0, 1.0 - cut / renew) if renew > 0 else 0.0
+            distribute(p_gen_kw, sites["pv_bus"], zone["pv_kw"] * fraction)
+            distribute(p_gen_kw, sites["wind_bus"], zone["wind_kw"] * fraction)
+            if inverter_kw is not None:
+                distribute(inverter_kw[:, 0], sites["pv_bus"], zone["pv_kw"] * fraction)
+                distribute(inverter_kw[:, 1], sites["wind_bus"], zone["wind_kw"] * fraction)
+            distribute(p_gen_kw, sites["diesel_bus"], max(0.0, actions.get("diesel_power_kw", 0.0)))
+            batt = actions.get("battery_power_kw", 0.0)
+            distribute(p_gen_kw if batt >= 0 else p_load_kw, sites["bess_bus"], abs(batt))
 
         p_net_mw = (p_load_kw - p_gen_kw) / 1000.0
         q_net_mvar = q_load_kvar / 1000.0
@@ -528,77 +545,73 @@ class IEEE33SingleMGEnv(gym.Env):
             "p_gen_kw": p_gen_kw,
             "p_net_mw": p_net_mw,
             "q_net_mvar": q_net_mvar,
+            **({"inverter_kw": inverter_kw} if inverter_kw is not None else {}),
         }
 
-    def _run_power_flow(self, p_net_mw, q_net_mvar):
+    def _run_power_flow(self, p_net_mw, q_net_mvar, *, inverter_kw=None):
         p_bus = np.asarray(p_net_mw, dtype=float) / self.base_mva
         q_bus = np.asarray(q_net_mvar, dtype=float) / self.base_mva
-        v_sq = np.ones(33, dtype=float)
-        line_loading = {}
-
-        def backward_sweep(voltage_sq):
-            active = {bus: float(p_bus[bus - 1]) for bus in self.network_buses}
-            reactive = {bus: float(q_bus[bus - 1]) for bus in self.network_buses}
-            active_flow, reactive_flow, active_loss = {}, {}, {}
-            for from_bus, to_bus in self.post_order:
-                branch = self.branch_map[(from_bus, to_bus)]
-                p_down = active[to_bus]
-                q_down = reactive[to_bus]
-                current_sq = (p_down**2 + q_down**2) / max(
-                    voltage_sq[from_bus - 1], 1e-9
-                )
-                p_loss = branch["r_pu"] * current_sq
-                active_flow[(from_bus, to_bus)] = p_down + p_loss
-                reactive_flow[(from_bus, to_bus)] = q_down + branch["x_pu"] * current_sq
-                active_loss[(from_bus, to_bus)] = p_loss
-                active[from_bus] += active_flow[(from_bus, to_bus)]
-                reactive[from_bus] += reactive_flow[(from_bus, to_bus)]
-            return active, reactive, active_flow, reactive_flow, active_loss
-
-        for _ in range(self.power_flow_max_iterations):
-            p_acc, q_acc, p_flow, q_flow, loss_pu = backward_sweep(v_sq)
-            next_v_sq = np.ones(33, dtype=float)
-            for from_bus, to_bus in self.branch_order:
-                branch = self.branch_map[(from_bus, to_bus)]
-                from_voltage_sq = max(next_v_sq[from_bus - 1], 1e-9)
-                active_flow = p_flow[(from_bus, to_bus)]
-                reactive_flow = q_flow[(from_bus, to_bus)]
-                drop = 2.0 * (
-                    branch["r_pu"] * active_flow + branch["x_pu"] * reactive_flow
-                )
-                correction = (
-                    (branch["r_pu"] ** 2 + branch["x_pu"] ** 2)
-                    * (active_flow**2 + reactive_flow**2)
-                    / from_voltage_sq
-                )
-                next_v_sq[to_bus - 1] = max(1e-9, from_voltage_sq - drop + correction)
-            relaxed = (
-                self.power_flow_relaxation * next_v_sq
-                + (1.0 - self.power_flow_relaxation) * v_sq
-            )
-            relaxed[0] = 1.0
-            if float(np.max(np.abs(relaxed - v_sq))) <= self.power_flow_tolerance:
-                v_sq = relaxed
+        # Complex backward/forward current sweep. Each row of paths
+        # indicates all receiving buses downstream of that branch.
+        if not hasattr(self, "_paths"):
+            paths = np.zeros((len(self.branch_order), len(self.network_buses)))
+            edge = {pair: i for i, pair in enumerate(self.branch_order)}
+            for parent, child in self.post_order:
+                i = edge[parent, child]
+                paths[i, child - 1] = 1.0
+                for pair, j in edge.items():
+                    if pair[0] == child:
+                        paths[i] += paths[j]
+            self._paths = paths
+            self._zline = np.array([complex(self.branch_map[k]["r_pu"],
+                                            self.branch_map[k]["x_pu"]) for k in self.branch_order])
+            self._send = np.array([i - 1 for i, _ in self.branch_order])
+        power = p_bus + 1j * q_bus
+        voltage = np.ones(len(power), dtype=np.complex128)
+        vv = self._vv if inverter_kw is not None else None
+        relaxation = self.power_flow_relaxation
+        if vv is not None:
+            active, q_cap = self._inverter_limits(inverter_kw)
+            q_rated = vv["limit"] * vv["kva"]
+            previous_error = np.inf
+        for sweep in range(1, self.power_flow_max_iterations + 1):
+            if vv is not None:
+                local_voltage = np.abs(voltage[vv["index"]])
+                requested = q_rated * np.interp(local_voltage, vv["curve"], [1., 0., 0., -1.])
+                q_kvar = np.clip(requested, -q_cap, q_cap)
+                q_gen = np.bincount(vv["index"], weights=q_kvar, minlength=33)
+                power.imag = q_bus - q_gen / (1000 * self.base_mva)
+            nodal_i = np.conj(power / voltage)
+            branch_i = self._paths @ nodal_i
+            next_v = 1.0 - self._paths.T @ (self._zline * branch_i)
+            error = np.max(np.abs(next_v - voltage))
+            if error <= self.power_flow_tolerance:
                 break
-            v_sq = relaxed
-
-        p_acc, q_acc, p_flow, q_flow, loss_pu = backward_sweep(v_sq)
-        for branch in self.branch_order:
-            apparent_power = np.hypot(
-                p_flow[branch] * self.base_mva,
-                q_flow[branch] * self.base_mva,
-            )
-            line_loading[branch] = apparent_power / self.branch_capacity_mva
-
-        v = np.sqrt(v_sq)
-        total_loss_kw = sum(loss_pu.values()) * self.base_mva * 1000.0
-        slack_p_mw = p_acc[self.slack_bus] * self.base_mva
-        slack_q_mvar = q_acc[self.slack_bus] * self.base_mva
+            if vv is not None:
+                if error > previous_error:
+                    relaxation *= 0.5
+                previous_error = error
+            voltage += relaxation * (next_v - voltage)
+        else:
+            raise RuntimeError(f"IEEE 33-bus power flow failed to converge at step {self.current_step} "
+                               f"for {self.zone_name} after {self.power_flow_max_iterations} sweeps")
+        sending = voltage[self._send] * np.conj(branch_i)
+        losses = self._zline.real * np.square(np.abs(branch_i))
+        p_flow = dict(zip(self.branch_order, sending.real))
+        q_flow = dict(zip(self.branch_order, sending.imag))
+        loss_pu = dict(zip(self.branch_order, losses))
+        loading = np.abs(sending) * self.base_mva / self.branch_capacity_mva
+        line_loading = dict(zip(self.branch_order, loading))
+        v = np.abs(voltage)
+        total_loss_kw = float(losses.sum() * self.base_mva * 1000.0)
+        slack = np.conj(nodal_i.sum()) * self.base_mva
+        slack_p_mw = float(slack.real)
+        slack_q_mvar = float(slack.imag)
         voltage_violation = np.maximum(0.0, self.voltage_min_pu - v) + np.maximum(
             0.0, v - self.voltage_max_pu
         )
 
-        return {
+        result = {
             "bus_voltage_pu": v,
             "line_p_flow_mw": {k: p_flow[k] * self.base_mva for k in p_flow},
             "line_q_flow_mvar": {k: q_flow[k] * self.base_mva for k in q_flow},
@@ -612,16 +625,41 @@ class IEEE33SingleMGEnv(gym.Env):
             "avg_voltage_dev_pu": float(np.mean(np.abs(v - 1.0))),
             "voltage_violation_sum": float(voltage_violation.sum()),
         }
+        if vv is not None:
+            result.update(
+                bus_q_gen_kvar=q_gen, bus_q_net_kvar=power.imag * (1000 * self.base_mva),
+                volt_var_sweeps=sweep, volt_var_residual_pu=float(error),
+                inverters=[
+                    dict(bus=int(bus + 1), kind=("pv", "wind")[kind],
+                         s_kva=float(s), p_kw=float(p), q_kvar=float(q), q_limit_kvar=float(cap),
+                         at_zero_enabled=bool(idle))
+                    for bus, kind, s, p, q, cap, idle in zip(
+                        vv["index"], vv["kind"], vv["kva"], active, q_kvar, q_cap, vv["idle"])
+                ],
+            )
+        return result
 
     def _internal_loss_kw(self, pf: TypingDict[str, Any]) -> float:
         bus_set = set(self.buses)
         return float(
             sum(
                 loss
-                for (from_bus, to_bus), loss in pf["line_loss_kw"].items()
+                for (from_bus, to_bus), loss in pf.get("branch_loss_kw", pf["line_loss_kw"]).items()
                 if from_bus in bus_set and to_bus in bus_set
             )
         )
+
+    def _boundary_import_kw(self, pf):
+        """Sending-end flows, net of incoming branch losses."""
+        buses = set(self.buses)
+        net = 1000.0 * pf["slack_p_mw"] if self.slack_bus in buses else 0.0
+        losses = pf.get("branch_loss_kw", pf["line_loss_kw"])
+        for (i, j), mw in pf.get("branch_p_flow_mw", pf["line_p_flow_mw"]).items():
+            if i not in buses and j in buses:
+                net += 1000.0 * mw - losses[i, j]
+            elif i in buses and j not in buses:
+                net -= 1000.0 * mw
+        return float(net)
 
     def _power_flow_from_dispatch(
         self,
@@ -630,6 +668,7 @@ class IEEE33SingleMGEnv(gym.Env):
         battery_power_kw,
         curtailment_kw=0.0,
         load_shedding_kw=0.0,
+        correction=False,
     ):
         bus_inj = self._build_bus_injections(
             zone_snapshot,
@@ -640,8 +679,29 @@ class IEEE33SingleMGEnv(gym.Env):
                 "load_shedding_kw": float(load_shedding_kw),
             },
         )
-        pf = self._run_power_flow(bus_inj["p_net_mw"], bus_inj["q_net_mvar"])
+        pf = self._settlement_flow(bus_inj, correction)
         return {"bus_inj": bus_inj, "pf": pf}
+
+    def _settlement_flow(self, bus, correction):
+        if self._vv is not None:
+            pf = self._run_power_flow(bus["p_net_mw"], bus["q_load_kvar"] / 1000.,
+                                      inverter_kw=bus["inverter_kw"])
+            bus["q_net_mvar"] = pf["bus_q_net_kvar"] / 1000.
+            return pf
+        return self._run_power_flow(bus["p_net_mw"], bus["q_net_mvar"])
+
+    def _limit_background_load(self, zone_snapshot):
+        # A local rollout has no diesel/storage actions for the four background
+        # zones. In an infeasible overload, cap their net imports at their PCCs.
+        shed = 0.0
+        for i, cap in enumerate(self.config["line_capacity_grid"]):
+            if i == self.idx:
+                continue
+            zone = zone_snapshot[f"MG{i + 1}"]
+            excess = max(0.0, zone["load_kw"] - zone["pv_kw"] - zone["wind_kw"] - cap)
+            zone["load_kw"] -= excess
+            shed += excess
+        return shed
 
     def _build_action_bounds(self):
         max_batt = self.battery_capacity * self.battery_max_power_ratio
@@ -661,7 +721,7 @@ class IEEE33SingleMGEnv(gym.Env):
         fuel_lim = (
             (self.diesel_fuel_level / 100.0)
             * self.diesel_fuel_capacity
-            / max(self.time_step, 1e-9)
+            / max(self.time_step * self.fuel_consumption_rate, 1e-9)
         )
         diesel_max = min(diesel_max, fuel_lim)
 
@@ -702,7 +762,7 @@ class IEEE33SingleMGEnv(gym.Env):
         grid_cmd = np.clip(grid / grid_scale, -1.0, 1.0)
         return np.array([diesel_cmd, batt_cmd, grid_cmd], dtype=np.float32)
 
-    def reset(self, seed=None):
+    def reset(self, seed=None, *, start_step=None):
         if seed is not None:
             np.random.seed(seed)
 
@@ -710,17 +770,20 @@ class IEEE33SingleMGEnv(gym.Env):
         if horizon <= 0:
             raise ValueError("episode_horizon must be positive")
         max_start = max(0, self.simulation_steps - horizon)
-        self.start_step = (
-            int(np.random.randint(0, max_start + 1))
-            if self.random_episode_start and max_start > 0
-            else 0
-        )
+        self.start_step = 0
+        if start_step is not None:
+            if int(start_step) != start_step or not 0 <= start_step <= max_start:
+                raise ValueError("Episode start outside the supplied frame")
+            self.start_step = int(start_step)
+        elif self.random_episode_start and max_start > 0:
+            stride = horizon if self.config.get("whole_days_only") else 1
+            self.start_step = int(np.random.randint(max_start // stride + 1)) * stride
         self.end_step = int(min(self.simulation_steps, self.start_step + horizon))
 
         self.current_step = int(self.start_step)
         self.episode_step = 0
         self.battery_soc = float(self.initial_soc)
-        self.diesel_fuel_level = 100.0
+        self.diesel_fuel_level = float(self.config["initial_fuel_pct"])
         self.cumulative_cost = 0.0
         self.operation_history = []
         self.balance_errors = []
@@ -746,12 +809,16 @@ class IEEE33SingleMGEnv(gym.Env):
                 "load_shedding_kw": 0.0,
             },
         )
-        self.last_pf = self._run_power_flow(bus_inj["p_net_mw"], bus_inj["q_net_mvar"])
+        if "inverter_kw" in bus_inj:
+            self.last_pf = self._settlement_flow(bus_inj, False)
+        else:
+            self.last_pf = self._run_power_flow(bus_inj["p_net_mw"], bus_inj["q_net_mvar"])
 
         sell_price = price * (self.grid_sell_price / self.grid_buy_price)
         return self._obs(pv, wind, load, 0.0, 0.0, price, sell_price, self.last_pf)
 
-    def step(self, action):
+    def propose(self, action):
+        """Resolve local device requests without advancing time or solving the feeder."""
         raw_action = self._check_action(action)
         zone_pv, zone_wind, zone_load, price = self._all_zone_inputs()
         zone_snapshot = {
@@ -772,76 +839,164 @@ class IEEE33SingleMGEnv(gym.Env):
         bounds = self._build_action_bounds()
         target_action = self._raw_action_to_target_physical(raw_action, bounds)
 
-        rhs_feasible = float(
-            np.clip(
-                rhs,
-                bounds["diesel_min"] + bounds["battery_min"] + bounds["grid_min"],
-                bounds["diesel_max"] + bounds["battery_max"] + bounds["grid_max"],
-            )
-        )
+        grid_target = float(np.clip(target_action[2], bounds["grid_min"], bounds["grid_max"]))
         diesel_target = float(
             np.clip(target_action[0], bounds["diesel_min"], bounds["diesel_max"])
         )
         batt_power = float(
             np.clip(target_action[1], bounds["battery_min"], bounds["battery_max"])
         )
-        grid_target = float(
-            np.clip(target_action[2], bounds["grid_min"], bounds["grid_max"])
-        )
-
-        residual = rhs_feasible - batt_power
+        mode = self.config.get("exchange_rule", "balance")
+        if mode not in ("balance", "shortage", "requested", "archived"):
+            raise ValueError("Unsupported exchange rule")
+        if mode == "archived":
+            # The nominal-peak archive clips the aggregate request before
+            # removing the actual battery dispatch. Keep the true load for settlement.
+            rhs = float(np.clip(
+                rhs,
+                bounds["diesel_min"] + bounds["battery_min"] + bounds["grid_min"],
+                bounds["diesel_max"] + bounds["battery_max"] + bounds["grid_max"],
+            ))
+        residual = rhs - batt_power
         diesel_min_feasible = max(bounds["diesel_min"], residual - bounds["grid_max"])
         diesel_max_feasible = min(bounds["diesel_max"], residual - bounds["grid_min"])
 
-        if diesel_min_feasible <= diesel_max_feasible:
+        feasible = diesel_min_feasible <= diesel_max_feasible
+        pre_loss_grid = None
+        if mode == "archived":
+            if feasible:
+                diesel_power = float(np.clip(diesel_target, diesel_min_feasible, diesel_max_feasible))
+                pre_loss_grid = float(np.clip(residual - diesel_power, bounds["grid_min"], bounds["grid_max"]))
+            else:
+                diesel_power = diesel_target
+                pre_loss_grid = grid_target
+        elif feasible:
+            # Share the imbalance in proportion to available ratings.
+            share = bounds["diesel_max"] / max(bounds["diesel_max"] + bounds["grid_max"], 1e-9)
+            request = diesel_target + share * (residual - diesel_target - grid_target)
             diesel_power = float(
-                np.clip(diesel_target, diesel_min_feasible, diesel_max_feasible)
-            )
-            grid_power = float(
-                np.clip(residual - diesel_power, bounds["grid_min"], bounds["grid_max"])
+                np.clip(request, diesel_min_feasible, diesel_max_feasible)
             )
         else:
-            diesel_power = diesel_target
-            grid_power = grid_target
-
-        preliminary = self._power_flow_from_dispatch(
-            zone_snapshot, diesel_power, batt_power
-        )
-        grid_power = float(
-            np.clip(
-                grid_power + self._internal_loss_kw(preliminary["pf"]),
-                bounds["grid_min"],
-                bounds["grid_max"],
+            # Even the closest feasible diesel/PCC pair needs shedding or curtailment.
+            diesel_power = (
+                bounds["diesel_max"]
+                if residual > bounds["grid_max"] + bounds["diesel_max"]
+                else bounds["diesel_min"]
             )
+
+        requested = mode == "requested" or (mode == "shortage" and not feasible)
+        if requested:
+            diesel_power = diesel_target
+        return dict(
+            request_exchange=requested, pre_loss_grid=pre_loss_grid,
+            diesel_power=diesel_power, battery_power=batt_power, grid_target=grid_target,
+            target_action=target_action, bounds=bounds, zone_snapshot=zone_snapshot, price=price,
         )
 
-        supply_gap = (
-            load
-            + self._internal_loss_kw(preliminary["pf"])
-            - (renewable + batt_power + diesel_power + grid_power)
-        )
-        load_shedding = min(load, supply_gap) if supply_gap > 0 else 0.0
-        curtail = min(renewable, -supply_gap) if supply_gap <= 0 else 0.0
-        served_load = max(load - load_shedding, 0.0)
-        final_evaluation = self._power_flow_from_dispatch(
-            zone_snapshot,
-            diesel_power,
-            batt_power,
-            curtailment_kw=curtail,
-            load_shedding_kw=load_shedding,
-        )
-        pf, bus_inj = final_evaluation["pf"], final_evaluation["bus_inj"]
-        self.last_pf = pf
+    @staticmethod
+    def _exchange_limits(proposal, internal_loss_kw):
+        bounds = proposal["bounds"]
+        lower, upper = bounds["grid_min"], bounds["grid_max"]
+        if proposal.get("pre_loss_grid") is not None:
+            # Retain the archive's PCC loss correction at every fixed-point iteration.
+            grid = float(np.clip(proposal["pre_loss_grid"] + internal_loss_kw, lower, upper))
+            return grid, grid
+        if proposal.get("request_exchange"):
+            return proposal["grid_target"], proposal["grid_target"]
+        return lower, upper
+
+    @staticmethod
+    def _damped_recourse(shed, cut, next_shed, next_cut, damping):
+        """Damp sign-reversing PCC residuals near the inverter capability curve."""
+        current = np.asarray(shed) - np.asarray(cut)
+        residual = (np.asarray(next_shed) - np.asarray(next_cut)) - current
+        previous, weight = damping
+        if previous is not None:
+            oscillating = (residual * previous < 0) & (np.abs(residual) >= .7 * np.abs(previous))
+            weight = np.where(oscillating, weight * .5, weight)
+        trial = current + weight * residual
+        return np.maximum(trial, 0.), np.maximum(-trial, 0.), (residual, weight)
+
+    def _local_settlement(self, proposal):
+        zone_snapshot = {key: dict(value) for key, value in proposal["zone_snapshot"].items()}
+        zone = zone_snapshot[self.zone_name]
+        load = zone["load_kw"]
+        renewable = zone["pv_kw"] + zone["wind_kw"]
+        rhs = load - renewable
+        bounds = proposal["bounds"]
+        diesel_power, batt_power = proposal["diesel_power"], proposal["battery_power"]
+        emergency_pf = None
+        # Recourse changes the feeder losses, so solve again until
+        # the bounded PCC exchange and the actual bus injections agree to 1 mW.
+        load_shedding = curtail = background_shed = 0.0
+        limit = self.power_flow_max_iterations
+        damping = (None, .5)
+        for iteration in range(limit * (2 if getattr(self, "_vv", None) is not None else 1)):
+            final_evaluation = self._power_flow_from_dispatch(
+                zone_snapshot, diesel_power, batt_power,
+                curtailment_kw=curtail, load_shedding_kw=load_shedding,
+                correction=iteration > 0,
+            )
+            pf, bus_inj = final_evaluation["pf"], final_evaluation["bus_inj"]
+            internal_loss_kw = self._internal_loss_kw(pf)
+            net_demand = rhs + internal_loss_kw - batt_power - diesel_power
+            grid_required = net_demand + curtail - load_shedding
+            grid_power = float(np.clip(grid_required, bounds["grid_min"], bounds["grid_max"]))
+            final_balance_error = grid_power - grid_required
+            low, high = self._exchange_limits(proposal, internal_loss_kw)
+            next_shed = min(load, max(0.0, net_demand - high))
+            next_curtail = min(renewable, max(0.0, low - net_demand))
+            if (abs(final_balance_error) <= 1e-6 and abs(next_shed - load_shedding) <= 1e-6
+                    and abs(next_curtail - curtail) <= 1e-6):
+                break
+            if final_balance_error < 0 and load_shedding >= load and not background_shed:
+                background_shed = self._limit_background_load(zone_snapshot)
+                if background_shed:
+                    emergency_pf = pf
+                    load_shedding = curtail = 0.0
+                    continue
+            if iteration + 1 >= limit:
+                load_shedding, curtail, damping = self._damped_recourse(
+                    load_shedding, curtail, next_shed, next_curtail, damping)
+            else:
+                load_shedding, curtail = next_shed, next_curtail
+        else:
+            raise RuntimeError(
+                f"Power balance did not converge for {self.zone_name} at step "
+                f"{self.current_step}, residual {final_balance_error:.8g} kW"
+            )
+        return dict(pf=pf, bus_inj=bus_inj, grid_power=grid_power, load_shedding=load_shedding,
+                    curtailment=curtail, background_load_shedding_kw=background_shed,
+                    emergency_pf=emergency_pf)
+
+    def step(self, action, *, joint=None):
+        proposal = None if joint is None else joint.get("proposal")
+        if proposal is None:
+            proposal = self.propose(action)
+        result = self._local_settlement(proposal) if joint is None else joint
+        pf, bus_inj = result["pf"], result["bus_inj"]
+        zone = proposal["zone_snapshot"][self.zone_name]
+        pv, wind, load = zone["pv_kw"], zone["wind_kw"], zone["load_kw"]
+        price = proposal["price"]
+        bounds, target_action = proposal["bounds"], proposal["target_action"]
+        diesel_power, batt_power = proposal["diesel_power"], proposal["battery_power"]
+        load_shedding, curtail = result["load_shedding"], result["curtailment"]
+        grid_power = result["grid_power"]
+        background_shed = result.get("background_load_shedding_kw", 0.0)
+        emergency_pf = result.get("emergency_pf")
+        served_load = load - load_shedding
         internal_loss_kw = self._internal_loss_kw(pf)
-        final_balance_error = (
-            renewable
-            + batt_power
-            + diesel_power
-            + grid_power
-            - curtail
-            - served_load
-            - internal_loss_kw
-        )
+        final_balance_error = (pv + wind - curtail + diesel_power + batt_power
+                               + grid_power - served_load - internal_loss_kw)
+        if not (0 <= load_shedding <= load and 0 <= curtail <= pv + wind
+                and bounds["grid_min"] <= grid_power <= bounds["grid_max"]
+                and bounds["diesel_min"] <= diesel_power <= bounds["diesel_max"]
+                and bounds["battery_min"] <= batt_power <= bounds["battery_max"]
+                and abs(final_balance_error) <= 1.0001e-6):
+            raise ValueError(f"Invalid settlement at {self.zone_name}, step {self.current_step}: "
+                             f"balance residual {final_balance_error:.9g} kW")
+        self.last_pf = pf
 
         dsoc = (
             -(batt_power * self.time_step)
@@ -875,16 +1030,12 @@ class IEEE33SingleMGEnv(gym.Env):
                 (served_load, self.line_capacity_load * self.line_safety_margin),
             ]
         )
-        branch_capacity_excess = 1000.0 * sum(
-            max(
-                0.0,
-                np.hypot(
-                    pf["line_p_flow_mw"][branch],
-                    pf["line_q_flow_mvar"][branch],
-                )
-                - self.line_safety_margin * self.branch_capacity_mva,
-            )
-            for branch in self.branch_order
+        # Background emergency relief must never erase an observed overload.
+        risk_cases = (pf,) if emergency_pf is None else (pf, emergency_pf)
+        branch_capacity_excess = 1000.0 * self.branch_capacity_mva * max(
+            sum(max(0.0, loading - self.line_safety_margin)
+                for loading in case["line_loading_pu"].values())
+            for case in risk_cases
         )
         capacity_excess = dispatch_capacity_excess + branch_capacity_excess
         line_penalty = self.capacity_violation_weight * capacity_excess
@@ -899,7 +1050,7 @@ class IEEE33SingleMGEnv(gym.Env):
         grid_import_cost = max(grid_power, 0.0) * price * self.time_step
         grid_export_credit = max(-grid_power, 0.0) * current_sell_price * self.time_step
 
-        voltage_penalty = pf["voltage_violation_sum"] * self.voltage_violation_weight
+        voltage_penalty = max(c["voltage_violation_sum"] for c in risk_cases) * self.voltage_violation_weight
         network_loss_penalty = (
             pf["total_loss_kw"] * self.network_loss_penalty_coef * self.time_step
         )
@@ -937,20 +1088,27 @@ class IEEE33SingleMGEnv(gym.Env):
             )
         )
 
-        economic_cost = (
-            diesel_cost
-            + grid_import_cost
-            - grid_export_credit
-            + curtail * self.curtailment_penalty * self.time_step
+        operating_cost = diesel_cost + grid_import_cost - grid_export_credit
+        recourse_cost = (
+            curtail * self.curtailment_penalty * self.time_step
             + load_shedding * self.load_shedding_penalty * self.time_step
             + network_loss_penalty
-            + slack_import_penalty
+        )
+        shaping_cost = (
+            slack_import_penalty
             + imbalance_penalty
             + ramp_penalty
             + diesel_ramp_penalty
             + grid_usage_penalty
             + soc_deviation_penalty
             + action_gap_penalty
+        )
+        economic_cost = operating_cost + recourse_cost + shaping_cost
+        boundary_kw = self._boundary_import_kw(pf)
+        voltage_samples = (np.asarray([v for _, _, v in pf["phase_voltage_rows"]])
+                           if "phase_voltage_rows" in pf else pf["bus_voltage_pu"])
+        voltage_violations = np.count_nonzero(
+            (voltage_samples < self.voltage_min_pu) | (voltage_samples > self.voltage_max_pu)
         )
         reward = float(
             np.clip(
@@ -975,6 +1133,12 @@ class IEEE33SingleMGEnv(gym.Env):
                 "battery_power": batt_power,
                 "diesel_power": diesel_power,
                 "grid_power": grid_power,
+                "boundary_import_kw": boundary_kw,
+                "boundary_minus_schedule_kw": boundary_kw - grid_power,
+                "voltage_violations": int(voltage_violations),
+                "voltage_samples": len(voltage_samples),
+                "line_overloads": int(sum(x > 1.0 for x in pf["line_loading_pu"].values())),
+                "line_samples": len(pf["line_loading_pu"]),
                 "battery_soc": self.battery_soc,
                 "fuel_level": self.diesel_fuel_level,
                 "retail_price": price,
@@ -982,10 +1146,22 @@ class IEEE33SingleMGEnv(gym.Env):
                 "sell_price": current_sell_price,
                 "curtailment": curtail,
                 "load_shedding": load_shedding,
+                "background_load_shedding_kw": background_shed,
+                "pre_emergency_vmin_pu": None if emergency_pf is None else emergency_pf["v_min_pu"],
+                "pre_emergency_vmax_pu": None if emergency_pf is None else emergency_pf["v_max_pu"],
+                "pre_emergency_voltage_excess_pu": (
+                    None if emergency_pf is None else emergency_pf["voltage_violation_sum"]
+                ),
+                "pre_emergency_max_loading_pu": (
+                    None if emergency_pf is None else max(emergency_pf["line_loading_pu"].values())
+                ),
                 "power_balance_error": final_balance_error,
                 "reward": reward,
                 "cost": economic_cost,
                 "economic_cost": economic_cost,
+                "operating_cost": operating_cost,
+                "recourse_cost": recourse_cost,
+                "shaping_cost": shaping_cost,
                 "constraint_cost": constraint_cost,
                 "voltage_penalty": voltage_penalty,
                 "line_penalty": line_penalty,
@@ -1020,14 +1196,20 @@ class IEEE33SingleMGEnv(gym.Env):
             }
         )
 
+        if "inverters" in pf:
+            self.operation_history[-1].update(
+                inverters=pf["inverters"],
+                bus_q_gen_kvar=pf["bus_q_gen_kvar"].tolist(),
+                bus_q_net_kvar=pf["bus_q_net_kvar"].tolist(),
+                volt_var_sweeps=pf["volt_var_sweeps"],
+                volt_var_residual_pu=pf["volt_var_residual_pu"],
+                inverter_q_kvar=float(sum(pf["bus_q_gen_kvar"][b-1] for b in self.buses)),
+            )
         self.prev_action = executed_policy_action.astype(np.float32)
         self.prev_diesel_power = float(diesel_power)
         self.current_step += 1
         self.episode_step += 1
-        done = (
-            self.current_step >= self.end_step
-            or self.current_step >= self.simulation_steps - 1
-        )
+        done = self.current_step >= self.end_step
 
         if done:
             next_pv, next_wind, next_load, next_price = pv, wind, load, price

@@ -17,8 +17,20 @@ Thumbs.db
 .coverage
 htmlcov/
 
-Environment_data_2018.csv
+*.csv
+*.csv.gz
 *.local.json
+*.local/
+**/local/
+*.pem
+*.key
+*.bin
+*.pt.new
+manifest.json
+result.json
+*.egg-info/
+build/
+dist/
 
 global_ring_qcmdp_weights/
 global_evaluation_results/

@@ -1,152 +1,116 @@
-from __future__ import annotations
-
+"""Export a trained Q-CMDP model's reward and safety circuits for a validation day."""
 import argparse
+import hashlib
 import json
 from pathlib import Path
-from typing import Any, Dict
 
 import numpy as np
+import pennylane as qml
 import torch
 
-from src.ieee33_mmg_env import IEEE33SingleMGEnv
-from src.qcmdp_single_mg_training import QCMDPConfig, QCMDPSingleMGTrainer
-from src.release_config import load_json, require_fields, resolve_relative_path
+from src.joint import joint_reset, joint_step
+from src.qcmdp_single_mg_training import QCMDPSingleMGTrainer
+from src.series import Series
+from train import check_origin, load_settings, settings_digest
+
+from .config import load_config
 
 
-def resolve_path(config_path: str, value: str) -> Path:
-    return Path(resolve_relative_path(config_path, value))
-
-
-def collect_extreme_load_states(
-    environment: IEEE33SingleMGEnv, rollout_steps: int
-) -> Dict[str, Dict[str, Any]]:
-    observation = environment.reset()
-    records = []
-    for _ in range(rollout_steps):
-        _, _, load, _ = environment._zone_inputs()
-        records.append(
-            {
-                "observation": np.asarray(observation, dtype=np.float32),
-                "load_kw": float(load),
-                "timestamp": str(environment.data.index[environment.current_step]),
-            }
-        )
-        observation, _, done, _ = environment.step(
-            np.zeros(environment.action_space.shape, dtype=np.float32)
-        )
-        if done:
-            break
-    if not records:
-        raise RuntimeError("No environment states were collected")
-    loads = np.asarray([record["load_kw"] for record in records])
+@torch.no_grad()
+def collect_extreme_load_states(trainer, envs, mg_id):
+    """Pair each requested load with its observation before the dispatch action."""
+    idx = next(i for i, env in enumerate(envs) if env.mg_id == mg_id)
+    env = envs[idx]
+    obs = joint_reset(envs) if len(envs) > 1 else [env.reset()]
+    observations = []
+    for t in range(env.episode_horizon):
+        observations.append(obs[idx].copy())
+        inputs = torch.as_tensor(np.stack(obs), dtype=torch.float32, device=trainer.device)
+        actions, _ = trainer.actor.act(inputs, deterministic=True)
+        actions = actions.cpu().numpy()
+        steps = joint_step(envs, actions) if len(envs) > 1 else [env.step(actions[0])]
+        if any(bool(done) != (t == env.episode_horizon - 1) for _, _, done, _ in steps):
+            raise RuntimeError("Validation episode length differs from episode_horizon")
+        obs = [step[0] for step in steps]
+    history = env.operation_history
+    loads = [r["load_demand"] for r in history]
+    indices = {"minimum_load": np.argmin(loads), "maximum_load": np.argmax(loads)}
     return {
-        "minimum_load": records[int(loads.argmin())],
-        "maximum_load": records[int(loads.argmax())],
+        name: dict(timestamp=str(history[i]["timestamp"]), load_kw=float(loads[i]),
+                   observation=observations[i])
+        for name, i in indices.items()
     }
 
 
-def tensor_to_list(value: torch.Tensor) -> Any:
-    return value.detach().cpu().numpy().tolist()
+def circuit_operations(critic, angles):
+    """Materialize PennyLane's gate sequence with bound angles in radians."""
+    tape = qml.tape.make_qscript(critic.qnode.func)(angles, critic.q_weights)
+    observables = [(m.obs.name, list(m.wires)) for m in tape.measurements]
+    if observables != [("PauliZ", [i]) for i in range(critic.n_qubits)]:
+        raise ValueError("Expected one Pauli-Z measurement per wire")
+    return [dict(gate=op.name, wires=list(op.wires),
+                 parameters=[float(value) for value in op.parameters])
+            for op in tape.operations]
 
 
-def critic_payload(critic, states: Dict[str, Dict[str, Any]]) -> Dict[str, Any]:
+@torch.no_grad()
+def critic_payload(critic, states):
     observations = torch.as_tensor(
-        np.stack([state["observation"] for state in states.values()]),
-        dtype=torch.float32,
-        device=critic.q_weights.device,
+        np.stack([row["observation"] for row in states.values()]), dtype=torch.float32
     )
-    with torch.no_grad():
-        encoded = torch.atan(critic.state_encoder(observations))
-        expectation_rows = []
-        for encoded_state in encoded:
-            output = critic.qnode(encoded_state, critic.q_weights)
-            if isinstance(output, (list, tuple)):
-                output = torch.stack(output)
-            expectation_rows.append(output.to(dtype=critic.q_weights.dtype))
-        expectations = torch.stack(expectation_rows)
-        values = critic.value_head(expectations).squeeze(-1)
+    angles = torch.atan(critic.state_encoder(observations))
+    circuits, rows = {}, []
+    for name, encoded in zip(states, angles):
+        circuits[name] = circuit_operations(critic, encoded)
+        values = critic.qnode(encoded, critic.q_weights)
+        rows.append(torch.stack(list(values)).to(critic.q_weights.dtype))
+    expectations = torch.stack(rows)
+    # Cross-check the exported PennyLane circuit against the batched training path.
+    torch.testing.assert_close(expectations, critic._analytic_features(angles),
+                               rtol=1e-4, atol=1e-5)
     return {
-        "encoded_angles": tensor_to_list(encoded),
-        "variational_angles": tensor_to_list(critic.q_weights),
-        "local_expectations": tensor_to_list(expectations),
-        "local_values": tensor_to_list(values),
-        "value_head": {
-            key: tensor_to_list(value)
-            for key, value in critic.value_head.state_dict().items()
-        },
+        "operations": circuits,
+        "encoded_angles": angles.tolist(),
+        "variational_angles": critic.q_weights.tolist(),
+        "local_expectations": expectations.tolist(),
+        "local_values": critic.value_head(expectations).squeeze(-1).tolist(),
+        "value_head": {k: v.tolist() for k, v in critic.value_head.state_dict().items()},
     }
 
 
-def build_payload(config_path: str) -> Dict[str, Any]:
-    hardware = load_json(config_path)
-    require_fields(
-        hardware,
-        {
-            "experiment_config",
-            "data_path",
-            "checkpoint_dir",
-            "mg_id",
-            "rollout_steps",
-            "shots",
-            "repetitions",
-            "payload_path",
-        },
-        "hardware evaluation",
-    )
-    experiment_path = resolve_path(config_path, hardware["experiment_config"])
-    experiment = load_json(str(experiment_path))
-    training = dict(experiment["training"])
-    training["device"] = "cpu"
-    environment_config = load_json(
-        resolve_relative_path(
-            str(experiment_path), str(experiment["environment_config"])
-        )
-    )
-    environment = IEEE33SingleMGEnv(
-        str(resolve_path(config_path, hardware["data_path"])),
-        environment_config,
-        int(hardware["mg_id"]),
-    )
-    trainer = QCMDPSingleMGTrainer(environment, QCMDPConfig.from_mapping(training))
-    checkpoint_dir = resolve_path(config_path, hardware["checkpoint_dir"])
-    trainer.reward_critic.load_state_dict(
-        torch.load(
-            checkpoint_dir / "reward_critic_weights.pt",
-            map_location="cpu",
-            weights_only=True,
-        )
-    )
-    trainer.safety_critic.load_state_dict(
-        torch.load(
-            checkpoint_dir / "safety_critic_weights.pt",
-            map_location="cpu",
-            weights_only=True,
-        )
-    )
+def build_payload(config_path):
+    hw = load_config(config_path)
+    cfg = load_settings(hw["experiment_config"])
+    mg_id = hw["mg_id"]
+    single = cfg["mode"] == "single"
+    if single and mg_id != cfg["mg_id"]:
+        raise ValueError("mg_id must match the single-microgrid experiment")
+    model = hw["checkpoint_dir"] / "model.pt"
+    data = Series(hw["data_path"], cfg["system"], cfg["environment"])
+    hashes = dict(model_sha256=hashlib.sha256(model.read_bytes()).hexdigest(),
+                  data_sha256=data.sha, settings_sha256=settings_digest(cfg))
+    if check_origin(model, hashes) != "verified":
+        raise ValueError("Expected model.pt and a completed training manifest.json")
+    ids = [mg_id] if single else range(1, 6)
+    envs = [data.env(i, cfg["validation_day"]) for i in ids]
+    # Verify the training configuration before selecting a local analytic reference.
+    trainer = QCMDPSingleMGTrainer(envs[0], dict(cfg["training"], device="cpu", shots=None))
+    trainer.load_state_dict_bundle(torch.load(model, map_location="cpu", weights_only=True))
+    trainer.actor.eval()
     trainer.reward_critic.eval()
     trainer.safety_critic.eval()
-    states = collect_extreme_load_states(environment, int(hardware["rollout_steps"]))
-    labels = list(states)
+    states = collect_extreme_load_states(trainer, envs, mg_id)
     return {
-        "schema_version": 1,
-        "shots": int(hardware["shots"]),
-        "repetitions": int(hardware["repetitions"]),
+        "origin": dict(**hashes, system=cfg["system"], mode=cfg["mode"],
+                       validation_day=cfg["validation_day"], mg_id=mg_id),
+        "shots": hw["shots"],
+        "repetitions": hw["repetitions"],
         "n_qubits": trainer.config.n_qubits,
         "n_layers": trainer.config.n_layers,
-        "state_labels": labels,
-        "states": {
-            label: {
-                "timestamp": states[label]["timestamp"],
-                "load_kw": states[label]["load_kw"],
-            }
-            for label in labels
-        },
-        "circuit": {
-            "encoding": ["RX", "RY", "RZ"],
-            "variational": ["RY", "RZ"],
-            "entangling": "nearest-neighbor CZ cascade",
-            "measurement": "PauliZ on every qubit",
-        },
+        "state_labels": list(states),
+        "states": {k: dict(timestamp=v["timestamp"], load_kw=v["load_kw"])
+                   for k, v in states.items()},
+        "measurement": "PauliZ on each wire in ascending order",
         "critics": {
             "reward": critic_payload(trainer.reward_critic, states),
             "safety": critic_payload(trainer.safety_critic, states),
@@ -154,27 +118,22 @@ def build_payload(config_path: str) -> Dict[str, Any]:
     }
 
 
-def main() -> None:
-    parser = argparse.ArgumentParser(
-        description="Export paper-aligned dual-VQC payloads for authorized QPU execution"
-    )
-    parser.add_argument(
-        "--config-json",
-        default=str(
-            Path(__file__).resolve().parents[1]
-            / "configs"
-            / "hardware_evaluation.template.json"
-        ),
-    )
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--config", type=Path, required=True)
     args = parser.parse_args()
-    configuration = load_json(args.config_json)
-    payload = build_payload(args.config_json)
-    output_path = resolve_path(args.config_json, configuration["payload_path"])
-    output_path.parent.mkdir(parents=True, exist_ok=True)
-    output_path.write_text(
-        json.dumps(payload, indent=2, ensure_ascii=False), encoding="utf-8"
-    )
-    print(f"payload={output_path}")
+    torch.set_num_threads(1)
+    try:
+        config = load_config(args.config)
+        output = config["payload_path"]
+        payload = build_payload(args.config)
+        content = json.dumps(payload, indent=2, allow_nan=False)
+        output.parent.mkdir(parents=True, exist_ok=True)
+        with output.open("x", encoding="utf-8") as stream:
+            stream.write(content)
+        print(output)
+    except (ValueError, OSError) as exc:
+        parser.error(str(exc))
 
 
 if __name__ == "__main__":

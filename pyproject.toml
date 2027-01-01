@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "qcmdp-mmg-dispatch"
-version = "1.0.0"
+version = "2.0.0"
 description = "Quantum federated constrained reinforcement learning for multi-microgrid dispatch"
 readme = "README.md"
 requires-python = ">=3.10"
@@ -12,10 +12,10 @@ license = {text = "MIT"}
 dependencies = [
   "numpy>=1.24",
   "pandas>=2.0",
-  "matplotlib>=3.7",
   "torch>=2.1",
   "pennylane>=0.36",
-  "gymnasium>=0.29"
+  "gymnasium>=0.29",
+  "OpenDSSDirect.py>=0.9.4,<0.10"
 ]
 
 [tool.setuptools.packages.find]

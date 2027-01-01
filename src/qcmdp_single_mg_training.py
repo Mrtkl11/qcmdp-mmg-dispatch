@@ -1,35 +1,16 @@
 from __future__ import annotations
 
 import time
-import argparse
 from dataclasses import asdict, dataclass
 from pathlib import Path
-from typing import Dict, Iterable, List, Mapping, Optional, Sequence, Tuple
+from typing import Dict, List, Mapping, Optional, Sequence, Tuple
 
-import matplotlib.pyplot as plt
 import numpy as np
-import pandas as pd
 import torch
 import torch.optim as optim
 
-try:
-    from .ieee33_mmg_env import IEEE33SingleMGEnv
-    from .qcmdp_model_pennylane import GaussianActor, QuantumCriticConfig, VQCCritic
-    from .release_config import (
-        load_json,
-        require_fields,
-        resolve_relative_path,
-        resolve_required_data_path,
-    )
-except ImportError:
-    from ieee33_mmg_env import IEEE33SingleMGEnv
-    from qcmdp_model_pennylane import GaussianActor, QuantumCriticConfig, VQCCritic
-    from release_config import (
-        load_json,
-        require_fields,
-        resolve_relative_path,
-        resolve_required_data_path,
-    )
+from .ieee33_mmg_env import IEEE33SingleMGEnv
+from .qcmdp_model_pennylane import GaussianActor, QuantumCriticConfig, VQCCritic
 
 
 @dataclass(frozen=True)
@@ -64,10 +45,10 @@ class QCMDPConfig:
     cost_critic_coef: float
     reward_adv_scale: float
     cost_adv_scale: float
-    dual_update_horizon: int
     target_kl: float
     log_interval: int
-    moving_average_window: int
+    kl_stop_factor: float
+    diesel_mu_bias: Optional[float] = None
 
     @classmethod
     def from_mapping(cls, values: Mapping[str, object]) -> "QCMDPConfig":
@@ -90,9 +71,11 @@ class RolloutBatch:
     next_val_r: np.ndarray
     val_c: np.ndarray
     next_val_c: np.ndarray
+    latent: Optional[np.ndarray] = None
 
     def as_dict(self) -> Dict[str, np.ndarray]:
         return {
+            **({"latent": self.latent} if self.latent is not None else {}),
             "obs": self.obs,
             "act": self.act,
             "rew": self.rew,
@@ -123,13 +106,6 @@ class TrainIterationStats:
     approx_kl: float
     horizon_cost: float
     elapsed_seconds: float
-
-
-def moving_average(values: Iterable[float], window: int) -> np.ndarray:
-    values = np.asarray(list(values), dtype=np.float32)
-    if len(values) < window:
-        return values
-    return np.convolve(values, np.ones(window, dtype=np.float32) / window, mode="valid")
 
 
 def compute_gae(
@@ -163,9 +139,19 @@ def normalize_vector(values: np.ndarray) -> np.ndarray:
     return (values - values.mean()) / (values.std() + 1e-8)
 
 
+def daily_cost_estimate(raw_costs, steps_per_day: int) -> float:
+    """Use all unscaled rollout samples, including the partial final day."""
+    costs = np.asarray(raw_costs, dtype=np.float64)
+    if costs.ndim != 1 or not costs.size or not np.isfinite(costs).all():
+        raise ValueError("Expected a nonempty rollout of finite costs")
+    if steps_per_day <= 0:
+        raise ValueError("steps_per_day must be positive")
+    return float(steps_per_day * costs.mean())
+
+
 class QCMDPSingleMGTrainer:
     def __init__(
-        self, env: IEEE33SingleMGEnv, config: Mapping[str, object] | QCMDPConfig
+        self, env: IEEE33SingleMGEnv, config: Mapping[str, object] | QCMDPConfig,
     ):
         self.env = env
         self.config = (
@@ -174,6 +160,8 @@ class QCMDPSingleMGTrainer:
             else QCMDPConfig.from_mapping(config)
         )
         self.device = self.config.device
+        if not np.isfinite(self.config.cost_scale) or self.config.cost_scale <= 0:
+            raise ValueError("cost_scale must be finite and positive")
 
         obs_dim = env.observation_space.shape[0]
         act_dim = env.action_space.shape[0]
@@ -193,6 +181,12 @@ class QCMDPSingleMGTrainer:
             self.config.log_std_min,
             self.config.log_std_max,
         ).to(self.device)
+        if self.config.diesel_mu_bias is not None:
+            bias = float(self.config.diesel_mu_bias)
+            if not np.isfinite(bias):
+                raise ValueError("diesel_mu_bias must be finite")
+            with torch.no_grad():
+                self.actor.mu_layer.bias[0].fill_(bias)
         self.reward_critic = VQCCritic(obs_dim, 1, qcfg).to(self.device)
         self.safety_critic = VQCCritic(obs_dim, 1, qcfg).to(self.device)
 
@@ -226,6 +220,7 @@ class QCMDPSingleMGTrainer:
         obs = self.env.reset()
         storage: Dict[str, List[float]] = {
             "obs": [],
+            "latent": [],
             "act": [],
             "rew": [],
             "cost": [],
@@ -248,41 +243,21 @@ class QCMDPSingleMGTrainer:
                 obs, dtype=torch.float32, device=self.device
             ).unsqueeze(0)
             with torch.no_grad():
-                action, log_prob = self.actor.act(obs_tensor, deterministic=False)
-                reward_value = self.reward_critic(obs_tensor)
-                safety_value = self.safety_critic(obs_tensor)
+                action, log_prob, latent = self.actor.sample_for_ppo(obs_tensor)
 
             action_np = action.squeeze(0).cpu().numpy().astype(np.float32)
             next_obs, reward, done, info = self.env.step(action_np)
-            real_cost = float(info.get("constraint_cost", 0.0))
+            real_cost = float(info["constraint_cost"])
             scaled_cost = real_cost * self.config.cost_scale
-
-            with torch.no_grad():
-                if done:
-                    next_reward_value = 0.0
-                    next_safety_value = 0.0
-                else:
-                    next_obs_tensor = torch.tensor(
-                        next_obs, dtype=torch.float32, device=self.device
-                    ).unsqueeze(0)
-                    next_reward_value = float(
-                        self.reward_critic(next_obs_tensor).item()
-                    )
-                    next_safety_value = float(
-                        self.safety_critic(next_obs_tensor).item()
-                    )
 
             storage["obs"].append(obs)
             storage["act"].append(action_np)
+            storage["latent"].append(latent[0].cpu().numpy())
             storage["rew"].append(float(reward))
             storage["cost"].append(scaled_cost)
             storage["real_cost"].append(real_cost)
             storage["done"].append(bool(done))
             storage["logp"].append(float(log_prob.item()))
-            storage["val_r"].append(float(reward_value.item()))
-            storage["val_c"].append(float(safety_value.item()))
-            storage["next_val_r"].append(next_reward_value)
-            storage["next_val_c"].append(next_safety_value)
 
             cumulative_reward += float(reward)
             cumulative_cost += real_cost
@@ -296,9 +271,19 @@ class QCMDPSingleMGTrainer:
             else:
                 obs = next_obs
 
+        # Actor sampling does not depend on either value prediction. The critics
+        # are frozen throughout this rollout, so evaluate each state once.
+        observations = torch.as_tensor(np.asarray([*storage["obs"], obs]),
+                                       dtype=torch.float32, device=self.device)
+        with torch.no_grad():
+            for key, critic in (("val_r", self.reward_critic), ("val_c", self.safety_critic)):
+                values = critic(observations).reshape(-1).cpu().numpy()
+                storage[key] = values[:-1]
+                storage["next_" + key] = np.where(storage["done"], 0.0, values[1:])
         rollout = RolloutBatch(
             obs=np.asarray(storage["obs"], dtype=np.float32),
             act=np.asarray(storage["act"], dtype=np.float32),
+            latent=np.asarray(storage["latent"], dtype=np.float32),
             rew=np.asarray(storage["rew"], dtype=np.float32),
             cost=np.asarray(storage["cost"], dtype=np.float32),
             real_cost=np.asarray(storage["real_cost"], dtype=np.float32),
@@ -365,15 +350,27 @@ class QCMDPSingleMGTrainer:
         old_logp_tensor: torch.Tensor,
         advantages_tensor: torch.Tensor,
         batch_indices: np.ndarray,
+        latent_tensor: Optional[torch.Tensor] = None,
     ) -> float:
         mb_obs = obs_tensor[batch_indices]
         mb_act = act_tensor[batch_indices]
         mb_old_logp = old_logp_tensor[batch_indices]
         mb_adv = advantages_tensor[batch_indices]
 
-        new_logp = self.actor.log_prob(mb_obs, mb_act)
+        self.actor_opt.zero_grad(set_to_none=True)
+        if latent_tensor is None:
+            new_logp = self.actor.log_prob(mb_obs, mb_act)
+        else:
+            new_logp = self.actor.latent_log_prob(mb_obs, latent_tensor[batch_indices])
+        log_ratio = new_logp - mb_old_logp
+        with torch.no_grad():
+            approx_kl = float((torch.expm1(log_ratio) - log_ratio).mean().item())
+        if not np.isfinite(approx_kl):
+            raise FloatingPointError("Non-finite policy divergence")
+        if approx_kl > self.config.kl_stop_factor * self.config.target_kl:
+            return approx_kl
         entropy = self.actor.entropy(mb_obs).mean()
-        ratio = torch.exp(new_logp - mb_old_logp)
+        ratio = torch.exp(log_ratio)
         surrogate_1 = ratio * mb_adv
         surrogate_2 = (
             torch.clamp(ratio, 1.0 - self.config.clip, 1.0 + self.config.clip) * mb_adv
@@ -382,13 +379,12 @@ class QCMDPSingleMGTrainer:
             -torch.min(surrogate_1, surrogate_2).mean() - self.config.ent_coef * entropy
         )
 
-        self.actor_opt.zero_grad()
         actor_loss.backward()
         torch.nn.utils.clip_grad_norm_(
             self.actor.parameters(), self.config.max_grad_norm
         )
         self.actor_opt.step()
-        return float((mb_old_logp - new_logp).mean().item())
+        return approx_kl
 
     def update(self, rollout: RolloutBatch) -> UpdateStats:
         reward_advantages, reward_returns = compute_gae(
@@ -408,6 +404,7 @@ class QCMDPSingleMGTrainer:
             self.config.gae_lambda,
         )
 
+        # Standardize only after combining the reward and scaled cost advantages.
         compound_advantages = normalize_vector(
             self.config.reward_adv_scale * reward_advantages
             - float(self.lagrange_multiplier)
@@ -417,6 +414,9 @@ class QCMDPSingleMGTrainer:
 
         obs_tensor = torch.tensor(rollout.obs, dtype=torch.float32, device=self.device)
         act_tensor = torch.tensor(rollout.act, dtype=torch.float32, device=self.device)
+        latent_tensor = None if rollout.latent is None else torch.as_tensor(
+            rollout.latent, dtype=torch.float32, device=self.device
+        )
         old_logp_tensor = torch.tensor(
             rollout.logp, dtype=torch.float32, device=self.device
         )
@@ -451,17 +451,15 @@ class QCMDPSingleMGTrainer:
                     old_logp_tensor,
                     advantages_tensor,
                     batch_indices,
+                    latent_tensor,
                 )
-                if approx_kl > 1.5 * self.config.target_kl:
+                if approx_kl > self.config.kl_stop_factor * self.config.target_kl:
                     early_stop = True
                     break
             if early_stop:
                 break
 
-        mean_step_cost = (
-            float(np.mean(rollout.real_cost)) if len(rollout.real_cost) > 0 else 0.0
-        )
-        horizon_cost = mean_step_cost * max(1, self.config.dual_update_horizon)
+        horizon_cost = daily_cost_estimate(rollout.real_cost, self.env.episode_horizon)
         dual_error = horizon_cost - self.config.cost_limit
         self.lagrange_multiplier = float(
             max(
@@ -525,529 +523,3 @@ class QCMDPSingleMGTrainer:
             },
             output_dir / "trainer_state.pt",
         )
-
-
-def operation_history_to_dataframes(operation_history: List[Mapping[str, object]]):
-    if not operation_history:
-        return pd.DataFrame(), pd.DataFrame(), pd.DataFrame(), pd.DataFrame()
-
-    history_df = pd.DataFrame(operation_history).copy()
-    history_df["timestamp"] = pd.to_datetime(history_df["timestamp"])
-    history_df = history_df.sort_values("timestamp").reset_index(drop=True)
-
-    voltage_rows: List[Dict[str, object]] = []
-    line_rows: List[Dict[str, object]] = []
-
-    for _, row in history_df.iterrows():
-        for bus_index, voltage_value in enumerate(
-            row.get("bus_voltage_pu", []) or [], start=1
-        ):
-            voltage_rows.append(
-                {
-                    "timestamp": row["timestamp"],
-                    "bus": bus_index,
-                    "voltage_pu": float(voltage_value),
-                    "mg": row.get("mg", ""),
-                }
-            )
-
-        line_loading = row.get("line_loading_pu", {})
-        line_p_flow = row.get("line_p_flow_mw", {})
-        line_loss = row.get("line_loss_kw", {})
-        for branch, loading in line_loading.items():
-            line_rows.append(
-                {
-                    "timestamp": row["timestamp"],
-                    "branch": branch,
-                    "loading_pu": float(loading),
-                    "p_flow_mw": float(line_p_flow.get(branch, np.nan)),
-                    "loss_kw": float(line_loss.get(branch, np.nan)),
-                }
-            )
-
-    voltage_df = pd.DataFrame(voltage_rows)
-    line_df = pd.DataFrame(line_rows)
-    metrics_df = history_df[
-        [
-            "timestamp",
-            "pv_power",
-            "wind_power",
-            "load_demand",
-            "battery_power",
-            "diesel_power",
-            "grid_power",
-            "battery_soc",
-            "fuel_level",
-            "buy_price",
-            "sell_price",
-            "curtailment",
-            "load_shedding",
-            "reward",
-            "network_total_loss_kw",
-            "network_v_min_pu",
-            "network_v_max_pu",
-            "network_avg_voltage_dev_pu",
-            "network_voltage_violation_sum",
-            "slack_p_mw",
-            "slack_q_mvar",
-            "constraint_cost",
-            "economic_cost",
-        ]
-    ].copy()
-    return history_df, voltage_df, line_df, metrics_df
-
-
-def plot_power_balance(history_df: pd.DataFrame, save_path: str, title: str):
-    x = np.arange(len(history_df), dtype=int)
-    pv_raw = history_df["pv_power"].astype(float).values
-    wind_raw = history_df["wind_power"].astype(float).values
-    diesel = history_df["diesel_power"].astype(float).values
-    battery = history_df["battery_power"].astype(float).values
-    grid = history_df["grid_power"].astype(float).values
-    raw_load = history_df["load_demand"].astype(float).values
-    curtailment = history_df["curtailment"].astype(float).values
-    load_shedding = history_df["load_shedding"].astype(float).values
-    buy_price = history_df["buy_price"].astype(float).values
-    balance_error = history_df["power_balance_error"].astype(float).values
-
-    renewable_total = np.maximum(pv_raw + wind_raw, 0.0)
-    with np.errstate(divide="ignore", invalid="ignore"):
-        pv_share = np.divide(
-            pv_raw,
-            renewable_total,
-            out=np.zeros_like(pv_raw),
-            where=renewable_total > 1e-9,
-        )
-        wind_share = np.divide(
-            wind_raw,
-            renewable_total,
-            out=np.zeros_like(wind_raw),
-            where=renewable_total > 1e-9,
-        )
-
-    pv_used = np.maximum(pv_raw - curtailment * pv_share, 0.0)
-    wind_used = np.maximum(wind_raw - curtailment * wind_share, 0.0)
-    bess_discharge = np.maximum(battery, 0.0)
-    bess_charge = np.maximum(-battery, 0.0)
-    grid_import = np.maximum(grid, 0.0)
-    grid_export = np.maximum(-grid, 0.0)
-    served_load = np.maximum(raw_load - load_shedding, 0.0)
-
-    positive_stack = {
-        "PV": pv_used,
-        "WIND": wind_used,
-        "DIESEL": diesel,
-        "BESS discharge": bess_discharge,
-        "GRID import": grid_import,
-    }
-    negative_stack = {
-        "LOAD": served_load,
-        "BESS charge": bess_charge,
-        "GRID export": grid_export,
-    }
-
-    residual = sum(positive_stack.values()) - sum(negative_stack.values())
-    residual_pos = np.maximum(residual, 0.0)
-    residual_neg = np.maximum(-residual, 0.0)
-
-    if np.any(residual_pos > 1e-9):
-        negative_stack["Residual absorption"] = residual_pos
-    if np.any(residual_neg > 1e-9):
-        positive_stack["Residual supply"] = residual_neg
-
-    fig, ax = plt.subplots(figsize=(16, 8))
-    color_map = {
-        "LOAD": "#4e79a7",
-        "PV": "#f28e2b",
-        "WIND": "#59a14f",
-        "DIESEL": "#e15759",
-        "BESS discharge": "#b07aa1",
-        "BESS charge": "#af7aa1",
-        "GRID import": "#76b7b2",
-        "GRID export": "#9c755f",
-        "Residual supply": "#bab0ab",
-        "Residual absorption": "#bab0ab",
-    }
-
-    bottom_pos = np.zeros(len(history_df), dtype=float)
-    for label in [
-        "PV",
-        "WIND",
-        "DIESEL",
-        "BESS discharge",
-        "GRID import",
-        "Residual supply",
-    ]:
-        if label in positive_stack:
-            ax.bar(
-                x,
-                positive_stack[label],
-                bottom=bottom_pos,
-                width=0.92,
-                label=label,
-                color=color_map[label],
-                alpha=0.95,
-            )
-            bottom_pos += positive_stack[label]
-
-    bottom_neg = np.zeros(len(history_df), dtype=float)
-    for label in ["LOAD", "BESS charge", "GRID export", "Residual absorption"]:
-        if label in negative_stack:
-            ax.bar(
-                x,
-                -negative_stack[label],
-                bottom=-bottom_neg,
-                width=0.92,
-                label=label,
-                color=color_map[label],
-                alpha=0.95,
-            )
-            bottom_neg += negative_stack[label]
-
-    ax.axhline(0.0, linewidth=1.0, color="black")
-    ax.plot(
-        x,
-        balance_error,
-        color="black",
-        linestyle="--",
-        linewidth=1.0,
-        label="Balance error",
-    )
-    ax.set_title(title)
-    ax.set_xlabel("Time Step")
-    ax.set_ylabel("Generation(+)/Demand(-) (kW)")
-    ax.grid(alpha=0.20, axis="y")
-
-    ax2 = ax.twinx()
-    ax2.plot(
-        x,
-        buy_price,
-        color="blue",
-        marker="o",
-        markersize=2.5,
-        linewidth=1.0,
-        label="Buy Price",
-    )
-    ax2.set_ylabel("Electricity Price")
-
-    h1, l1 = ax.get_legend_handles_labels()
-    h2, l2 = ax2.get_legend_handles_labels()
-    ax.legend(h1 + h2, l1 + l2, loc="upper left", ncol=2, framealpha=0.92)
-
-    fig.tight_layout()
-    fig.savefig(save_path, dpi=180, bbox_inches="tight")
-    plt.close(fig)
-
-
-def plot_voltage_profile(
-    voltage_df: pd.DataFrame,
-    save_path: str,
-    title: str,
-    voltage_min: float,
-    voltage_max: float,
-):
-    if voltage_df.empty:
-        return
-    aggregated = (
-        voltage_df.groupby("bus")["voltage_pu"]
-        .agg(["min", "mean", "max"])
-        .reset_index()
-    )
-    fig, ax = plt.subplots(figsize=(11.5, 5.8))
-    ax.fill_between(
-        aggregated["bus"],
-        aggregated["min"],
-        aggregated["max"],
-        alpha=0.30,
-        label="Min-Max band",
-    )
-    ax.plot(
-        aggregated["bus"],
-        aggregated["mean"],
-        marker="o",
-        linewidth=1.8,
-        label="Mean voltage",
-    )
-    ax.set_xlabel("Bus index")
-    ax.set_ylabel("Voltage (p.u.)")
-    ax.set_title(title)
-    ax.axhline(voltage_min, color="tab:red", linestyle="--", linewidth=1)
-    ax.axhline(voltage_max, color="tab:red", linestyle="--", linewidth=1)
-    ax.grid(alpha=0.22, linestyle="--")
-    ax.legend(loc="upper right")
-    fig.tight_layout()
-    fig.savefig(save_path, dpi=300)
-    plt.close(fig)
-
-
-def plot_voltage_heatmap(
-    voltage_df: pd.DataFrame,
-    save_path: str,
-    title: str,
-    voltage_min: float,
-    voltage_max: float,
-):
-    if voltage_df.empty:
-        return
-    pivot = voltage_df.pivot(
-        index="timestamp", columns="bus", values="voltage_pu"
-    ).sort_index()
-    fig, ax = plt.subplots(figsize=(12, 5.5))
-    image = ax.imshow(
-        pivot.values,
-        aspect="auto",
-        interpolation="nearest",
-        vmin=voltage_min,
-        vmax=voltage_max,
-    )
-    ax.set_title(title)
-    ax.set_xlabel("Bus index")
-    ax.set_ylabel("Time step")
-    ax.set_xticks(np.arange(pivot.shape[1]))
-    ax.set_xticklabels(list(pivot.columns), rotation=90)
-    fig.colorbar(image, ax=ax, label="Voltage (p.u.)")
-    fig.tight_layout()
-    fig.savefig(save_path, dpi=200)
-    plt.close(fig)
-
-
-def plot_network_power_metrics(metrics_df: pd.DataFrame, save_path: str):
-    if metrics_df.empty:
-        return
-    x = np.arange(len(metrics_df))
-    fig, ax = plt.subplots(figsize=(12, 5.5))
-    ax.plot(
-        x,
-        metrics_df["network_total_loss_kw"].astype(float).values,
-        label="Network loss (kW)",
-        color="tab:blue",
-    )
-    ax.set_xlabel("Time step")
-    ax.set_ylabel("Network loss (kW)", color="tab:blue")
-    ax.grid(alpha=0.25)
-    ax2 = ax.twinx()
-    ax2.plot(
-        x,
-        metrics_df["slack_p_mw"].astype(float).values,
-        label="Slack P (MW)",
-        color="tab:orange",
-    )
-    ax2.set_ylabel("Slack P (MW)", color="tab:orange")
-    h1, l1 = ax.get_legend_handles_labels()
-    h2, l2 = ax2.get_legend_handles_labels()
-    ax2.legend(h1 + h2, l1 + l2, loc="upper right")
-    ax.set_title("Network Power Metrics")
-    fig.tight_layout()
-    fig.savefig(save_path, dpi=200)
-    plt.close(fig)
-
-
-def plot_line_loading(line_df: pd.DataFrame, save_path: str, title: str):
-    if line_df.empty:
-        return
-    latest_timestamp = line_df["timestamp"].max()
-    snapshot = (
-        line_df[line_df["timestamp"] == latest_timestamp].copy().sort_values("branch")
-    )
-    fig, ax = plt.subplots(figsize=(12, 5))
-    ax.bar(np.arange(len(snapshot)), snapshot["loading_pu"].astype(float).values)
-    ax.axhline(1.0, linestyle="--", color="red", label="Loading Limit = 1.0 p.u.")
-    ax.set_xticks(np.arange(len(snapshot)))
-    ax.set_xticklabels(snapshot["branch"].tolist(), rotation=90)
-    ax.set_ylabel("Loading (p.u.)")
-    ax.set_title(title)
-    ax.legend()
-    fig.tight_layout()
-    fig.savefig(save_path, dpi=200)
-    plt.close(fig)
-
-
-def plot_training_rewards(
-    training_history: List[TrainIterationStats], save_path: str, ma_window: int
-):
-    episode_returns = [entry.episode_return for entry in training_history]
-    fig, ax = plt.subplots(figsize=(8, 4))
-    x = np.arange(1, len(episode_returns) + 1)
-    ax.plot(x, episode_returns, alpha=0.4, label="Raw Return")
-
-    ma_values = moving_average(episode_returns, window=ma_window)
-    x_ma = (
-        np.arange(ma_window, len(episode_returns) + 1)
-        if len(episode_returns) >= ma_window
-        else x
-    )
-    ax.plot(x_ma, ma_values, linewidth=2, label=f"MA({ma_window})")
-    ax.set_xlabel("Update Iterations")
-    ax.set_ylabel("Episode Return")
-    ax.set_title("Q-CMDP Training Convergence")
-    ax.grid(alpha=0.2)
-    ax.legend()
-    fig.tight_layout()
-    fig.savefig(save_path, dpi=200)
-    plt.close(fig)
-
-
-def save_training_history(
-    training_history: List[TrainIterationStats], save_path: str | Path
-) -> pd.DataFrame:
-    history_df = pd.DataFrame([asdict(entry) for entry in training_history])
-    history_df.to_csv(save_path, index=False)
-    return history_df
-
-
-def run_evaluation_and_plot(
-    trainer: QCMDPSingleMGTrainer,
-    env: IEEE33SingleMGEnv,
-    mg_id: int,
-    output_dir: str = "output_eval",
-):
-    output_dir_path = Path(output_dir)
-    output_dir_path.mkdir(parents=True, exist_ok=True)
-    obs = env.reset()
-
-    print(
-        f"[{output_dir}] running deterministic {env.episode_horizon}-step dispatch evaluation"
-    )
-    for _ in range(env.episode_horizon):
-        obs_tensor = torch.tensor(
-            obs, dtype=torch.float32, device=trainer.device
-        ).unsqueeze(0)
-        with torch.no_grad():
-            action, _ = trainer.actor.act(obs_tensor, deterministic=True)
-        obs, _, done, _ = env.step(action.squeeze(0).cpu().numpy())
-        if done:
-            break
-
-    history = getattr(env, "operation_history", [])
-    if not history:
-        print(f"[{output_dir}] operation_history is empty; skip plotting")
-        return
-
-    history_df, voltage_df, line_df, metrics_df = operation_history_to_dataframes(
-        history
-    )
-    history_df.to_csv(output_dir_path / "operation_history.csv", index=False)
-    voltage_df.to_csv(output_dir_path / "bus_voltage_timeseries.csv", index=False)
-    line_df.to_csv(output_dir_path / "line_loading_timeseries.csv", index=False)
-    metrics_df.to_csv(output_dir_path / "network_metrics_timeseries.csv", index=False)
-
-    mg_name = f"MG{mg_id}"
-    plot_power_balance(
-        history_df,
-        str(output_dir_path / "power_balance.png"),
-        f"Power Balance ({mg_name})",
-    )
-    plot_voltage_profile(
-        voltage_df,
-        str(output_dir_path / "voltage_profile_summary.png"),
-        f"Voltage Profile ({mg_name})",
-        env.voltage_min_pu,
-        env.voltage_max_pu,
-    )
-    plot_voltage_heatmap(
-        voltage_df,
-        str(output_dir_path / "voltage_heatmap.png"),
-        f"Bus Voltage Heatmap ({mg_name})",
-        env.voltage_min_pu,
-        env.voltage_max_pu,
-    )
-    plot_network_power_metrics(
-        metrics_df, str(output_dir_path / "network_power_metrics.png")
-    )
-    plot_line_loading(
-        line_df,
-        str(output_dir_path / "line_loading_last_step.png"),
-        f"Line Loading Snapshot ({mg_name})",
-    )
-
-    print(f"[{output_dir}] evaluation artifacts saved")
-
-
-def build_arg_parser() -> argparse.ArgumentParser:
-    parser = argparse.ArgumentParser(
-        description="Single-microgrid Q-CMDP training entrypoint."
-    )
-    parser.add_argument(
-        "--data-path", type=str, default=None, help="Path to the external dataset CSV."
-    )
-    parser.add_argument(
-        "--mg-id", type=int, default=1, help="Microgrid index in [1, 5]."
-    )
-    parser.add_argument(
-        "--output-dir",
-        type=str,
-        default=None,
-        help="Directory for weights, logs, and figures.",
-    )
-    parser.add_argument(
-        "--config-json",
-        type=str,
-        default=str(
-            Path(__file__).resolve().parents[1]
-            / "configs"
-            / "experiment_config.template.json"
-        ),
-        help="JSON file containing the environment and Q-CMDP experiment configuration.",
-    )
-    parser.add_argument(
-        "--updates", type=int, default=None, help="Optional update-count override."
-    )
-    parser.add_argument(
-        "--device", type=str, default=None, help="Torch device, e.g. cpu or cuda."
-    )
-    return parser
-
-
-def main():
-    args = build_arg_parser().parse_args()
-    data_path = resolve_required_data_path(args.data_path, "QCMDP_DATA_PATH")
-    mg_id = int(args.mg_id)
-    output_dir = Path(args.output_dir or f"q_cmdp_single_mg{mg_id}_outputs")
-    output_dir.mkdir(parents=True, exist_ok=True)
-
-    payload = load_json(args.config_json)
-    require_fields(payload, {"environment_config", "training"}, "experiment")
-    if not isinstance(payload["training"], dict):
-        raise ValueError("training must be a JSON object")
-    training_values = dict(payload["training"])
-    if args.device:
-        training_values["device"] = args.device
-    elif training_values.get("device") == "auto":
-        training_values["device"] = "cuda" if torch.cuda.is_available() else "cpu"
-    if args.updates is not None:
-        training_values["updates"] = args.updates
-    config = QCMDPConfig.from_mapping(training_values)
-    environment_path = resolve_relative_path(
-        args.config_json, str(payload["environment_config"])
-    )
-    environment_config = load_json(environment_path)
-    np.random.seed(config.seed)
-    torch.manual_seed(config.seed)
-
-    print("=" * 50)
-    print(f"Start Q-CMDP training (MG_ID={mg_id})")
-    print(f"Device: {config.device}")
-    print(f"Data path: {data_path}")
-    print("=" * 50)
-
-    env = IEEE33SingleMGEnv(data_path=data_path, config=environment_config, mg_id=mg_id)
-    trainer = QCMDPSingleMGTrainer(env, config)
-    training_history = trainer.train()
-
-    trainer.save_checkpoint(output_dir)
-    plot_training_rewards(
-        training_history,
-        str(output_dir / "training_convergence.png"),
-        config.moving_average_window,
-    )
-    save_training_history(training_history, output_dir / "training_convergence.csv")
-
-    env.random_episode_start = False
-    run_evaluation_and_plot(trainer, env, mg_id=mg_id, output_dir=str(output_dir))
-
-
-if __name__ == "__main__":
-    main()
-
-
-QCMDP_SingleMG_Trainer = QCMDPSingleMGTrainer
